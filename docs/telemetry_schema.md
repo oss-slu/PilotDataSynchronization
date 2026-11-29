@@ -24,8 +24,8 @@ before `pilot_id` and `flight_id` existed and do not have those two columns:
 | Field | Type | Units | Source (DataRef) | Notes |
 |---|---|---|---|---|
 | `timestamp` | ISO-8601 string (UTC, ms precision) | — | wall-clock time at CSV write, not sim time | Set by `data_logger.py`, not the plugin |
-| `pilot_id` | string | — | `--pilot-id` on `data_logger.py` | Join key to pilot metadata. Defaults to `unknown` when the argument is omitted |
-| `flight_id` | string | — | `--flight-id` on `data_logger.py` | One flight. Defaults to a UTC timestamp generated per relay connection |
+| `pilot_id` | string | — | `--pilot-id` on `data_logger.py` | Identifies the pilot; must match the Flight's row in `flights.csv` (§4b). Defaults to `unknown` when the argument is omitted |
+| `flight_id` | string | — | `--flight-id` on `data_logger.py` | One flight; the join key to Pilot metadata through `flights.csv` (§4b). Defaults to a UTC timestamp generated per relay connection |
 | `altitude` | float | feet (data collected before #196 is feet × 3.28084, see below) | `sim/cockpit2/gauges/indicators/altitude_ft_pilot` | Pilot's barometric altimeter reading |
 | `heading` | float | degrees magnetic | `sim/cockpit2/gauges/indicators/heading_AHARS_deg_mag_pilot` | AHARS-sourced |
 | `vertical_speed` | float | feet/min | `sim/cockpit2/gauges/indicators/vvi_fpm_pilot` | Positive = climbing |
@@ -163,18 +163,49 @@ columns, blank where a target is not being scored (its **Settle window**). Its
 generated flight id is one per run rather than per connection, so a mirror
 reconnect continues the same flight.
 
-### 4b. Pilot metadata table (one row per pilot, joined on `pilot_id`)
+### 4b. Pilot metadata (`pilots.csv` and `flights.csv`, #291)
 
-None of these fields exist anywhere in the codebase today; they must be
-collected separately (e.g. an intake form or a small CSV maintained
-alongside the telemetry data) and joined in at feature-engineering time.
+**Pilot metadata** lives in two files in `inference/data/`, written by the
+relay (`relay/src/pilots.rs`). The relay's screens that fill them in arrive
+with #290; until then nothing writes them. Both are plain CSV with a header
+row, written whole and then renamed into place so a reader never sees half a
+file:
+
+- **`pilots.csv`**: one row per pilot, their metadata as it is now. Editing a
+  pilot replaces their row.
+- **`flights.csv`**: one row per **Flight**, written when it starts, with a
+  snapshot of the pilot's metadata at that moment. Editing a pilot later
+  never changes it, so updated metadata applies to new Flights only.
+
+Join metadata onto Samples by `flight_id` through `flights.csv`, not by
+`pilot_id` through `pilots.csv`, so each Flight carries the metadata it was
+flown with. `pilot_inference.pilot_metadata.attach_flight_metadata` does this.
+It keeps every Sample, leaves the snapshot blank (NaN) for a Flight with no
+metadata, and raises an error if a Sample's `pilot_id` disagrees with its
+Flight's row. `flights_missing_metadata` lists the Flights with that gap.
+
+`pilots.csv` columns:
 
 | Field | Type | Units | Notes |
 |---|---|---|---|
-| `pilot_id` | string | — | join key to telemetry table |
+| `pilot_id` | string | — | unique; one row per pilot |
 | `certification_level` | string (categorical) | — | e.g. Student, Private, Commercial, ATP — exact category set TBD with client |
 | `flight_hours` | float | hours | total logged flight hours |
 | `pilot_rating` | string or numeric | — | client mentioned "pilot rating" as distinct from certification; the client says it is the type of certification, not a performance score (see below) |
+
+`certification_level` and `pilot_rating` are free text until the client
+settles their categories. `flight_hours` is blank when unknown.
+
+`flights.csv` columns:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `flight_id` | string | unique; the join key to the telemetry table |
+| `pilot_id` | string | must match the `pilot_id` on the Flight's Samples |
+| `mode` | `capture` or `live_groups` | **Capture mode** or **Live groups mode**, fixed for the Flight |
+| `started_at` | RFC 3339 timestamp with offset | when the relay started the Flight |
+| `brief` | string | the **Brief** flown; blank in Capture mode, required in Live groups mode |
+| `certification_level`, `flight_hours`, `pilot_rating` | as in `pilots.csv` | the snapshot; all three blank when the pilot had no metadata when the Flight started |
 
 **Answered by the client:** `pilot_rating` is the type of certification, not an
 evaluative score (see [client_meeting_notes.md](client_meeting_notes.md)). It
@@ -239,8 +270,10 @@ between pilots.
    heading, vertical speed, or airspeed — the single largest gap, since the
    client's entire performance metric depends on it. Need a decision on
    source (instructor-assigned scenario target vs. autopilot bug).
-2. **No pilot metadata pipeline exists** — certification level, flight
-   hours, and pilot rating are not collected or stored anywhere in the repo.
+2. **Pilot metadata is stored but not yet collected.** `pilots.csv` and
+   `flights.csv` (§4b) hold certification level, flight hours and pilot
+   rating, and the relay writes them once its start menu lands (#290).
+   Until then nothing fills them in.
 3. **`pilot_rating` is ambiguous** — needs clarification from the client on
    whether it's a licensing rating or a performance score.
 4. **`pilot_id` / `flight_id` are captured, but only if the logger is told.**

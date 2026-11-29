@@ -127,6 +127,9 @@ pub(crate) struct State {
     // Mirror destination: the Python side reads the same packets iMotions gets
     pub mirror_addr_field: String,
     pub mirror_connected: bool,
+
+    // Start menu, Pilot and Flight screens, Capture mode (#290)
+    pub menu: crate::menu::Menu,
 }
 
 impl Default for State {
@@ -170,6 +173,8 @@ impl Default for State {
 
             mirror_addr_field: String::new(),
             mirror_connected: false,
+
+            menu: crate::menu::Menu::default(),
         }
     }
 }

@@ -38,6 +38,18 @@ _Avoid_: Fake iMotions
 A second destination the **Relay** copies every packet to, so the Python side can read a flight while iMotions records it. The copy is best effort: packets are dropped if the mirror falls behind, and the iMotions stream is never held up for it (`docs/adr/0003`).
 _Avoid_: Python stream, fan-out, secondary connection, sink
 
+**Weather**:
+The conditions at the aircraft in the simulator (wind, visibility, temperature, pressure, cloud and precipitation), recorded with each **Sample**. It is what X-Plane rendered, which a real-world report for the same place may not match.
+_Avoid_: METAR, conditions
+
+**Capture mode**:
+Running a **Flight** so that its **Samples** are recorded and nothing else is done with them.
+_Avoid_: Data collection mode, logging mode
+
+**Live groups mode**:
+Running a **Flight** so that its **Samples** are recorded, **Deviation** is scored against a **Brief** as it goes, and the **Pilot**'s leaning towards a **Performance group** is shown. Capture mode or Live groups mode is chosen when the **Flight** starts and does not change during it.
+_Avoid_: Clustering mode (clustering is how **Performance groups** are formed from finished **Flights**)
+
 ### Performance measurement
 
 **Airspeed**:
@@ -80,6 +92,10 @@ _Avoid_: Segment (the client's seven phases), phase
 A directive to the pilot that sets new **Targets** from the moment it is given, such as "change heading to 20". Targets it does not mention carry over from the one before. The client's instructions are standardized across pilots.
 _Avoid_: Command, prompt, target change
 
+**Instructor**:
+The person running a **Flight**, who gives its **Instructions**.
+_Avoid_: Operator
+
 **Brief**:
 The ordered list of **Instructions** for a **Flight**, each with the **Targets** it sets. The client's scenario briefing is one; so is one we write for a flight we fly ourselves.
 _Avoid_: Script, scenario, flight plan, briefing
@@ -99,7 +115,7 @@ One continuous simulator session by one pilot.
 _Avoid_: Session, run, trip
 
 **Pilot metadata**:
-Facts about a pilot that are not telemetry: certification level, flight hours and pilot rating.
+Facts about a pilot that are not telemetry: certification level, flight hours and pilot rating. A **Flight** keeps the values it was flown with, so a later change to a pilot's metadata applies only to new **Flights**.
 _Avoid_: Pilot profile, demographics
 
 ### Synthetic pilots
@@ -144,4 +160,4 @@ _Avoid_: Fake data, dummy data, mock data
 - **Target** source is the **Instruction**: the client gives standardized, timestamped instructions during the flight, and iMotions holds the timestamps. Her **Brief** and timestamps have not been shared, so targets exist only for flights we brief ourselves. The heading reference for her routes (true vs. magnetic) is unresolved.
 - Climbs are not settled: whether altitude **Deviation** counts while the pilot climbs to a new altitude **Target**, or only after level-off. A climb outlasts a **Settle window**. Our level-hold **Briefs** avoid the question; the client's scenario does not.
 - **Leg** and **Segment** may or may not line up. The client's seven **Segments** are unknown until she shares them, so how they map to our **Legs** is open.
-- **Segment** names and boundaries are unknown until the client shares her seven-phase segmentation, which she marks by hand from the iMotions audio and video. Detecting **Instructions** automatically, for example from the eye tracker's audio, is later work; today the client segments by hand.
+- **Segment** names and boundaries are unknown until the client shares her seven-phase segmentation, which she marks by hand from the iMotions audio and video. Detecting **Instructions** automatically, for example from the eye tracker's audio, is later work; today the client segments by hand. For **Flights** we fly ourselves the plan is to transcribe the **Instructor**'s spoken callouts and have the **Instructor** confirm each detected **Instruction** before it takes effect.

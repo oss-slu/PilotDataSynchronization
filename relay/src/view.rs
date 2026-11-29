@@ -3,10 +3,13 @@
 //! Each UI element is produced by a small focused function to improve readability,
 //! testability and maintainability. The `view` function composes those elements.
 
-use iced::widget::{button, column, container, pick_list, row, text, text_input, toggler};
+use iced::widget::{
+    button, column, container, pick_list, row, scrollable, text, text_input, toggler,
+};
 use iced::{Element, Length};
 use iced_aw::{helpers::card, style};
 
+use crate::menu::{FlightCapture, Menu, MenuMessage, Screen};
 use crate::state::{IMOTIONS_ADDR_HINT, MIRROR_ADDR_HINT};
 use crate::{Message, State};
 
@@ -17,7 +20,8 @@ const EVENT_LOG_VISIBLE: usize = 5;
 
 /// Compose the UI by collecting small, single-responsibility elements.
 pub(crate) fn view(state: &State) -> UIElement {
-    let mut elements: Vec<UIElement> = Vec::new();
+    // Start menu, Pilot form, main window and Capture mode, above the rest.
+    let mut elements: Vec<UIElement> = vec![menu_panel(state)];
 
     // Optional error banner
     if let Some(err) = spawn_error_message(state) {
@@ -56,7 +60,7 @@ pub(crate) fn view(state: &State) -> UIElement {
     // XML download / card
     elements.push(xml_download_popup(state));
 
-    column(elements).into()
+    scrollable(column(elements)).into()
 }
 
 fn spawn_error_message(state: &State) -> Option<UIElement> {
@@ -333,4 +337,178 @@ fn send_packet_row(state: &State) -> UIElement {
     .spacing(5)
     .align_y(iced::Alignment::Center)
     .into()
+}
+
+// --- Start menu, Pilot form, main window and Capture mode (#290) ---------------
+
+/// The menu panel: whichever screen the Instructor is on, plus the last
+/// problem, if there is one.
+fn menu_panel(state: &State) -> UIElement {
+    let menu = &state.menu;
+    let mut panel: Vec<UIElement> = vec![match menu.screen {
+        Screen::StartMenu => start_menu(menu),
+        Screen::PilotForm => pilot_form(menu),
+        Screen::Main => main_window_menu(menu),
+        Screen::NewFlight => new_flight_screen(menu),
+        Screen::Capturing => capturing_screen(state),
+    }];
+    if let Some(error) = &menu.error {
+        panel.push(text(format!("[WARN] {error}")).into());
+    }
+    container(column(panel).spacing(8))
+        .padding(10)
+        .width(Length::Fill)
+        .style(container::rounded_box)
+        .into()
+}
+
+fn menu_button(label: &str, message: MenuMessage) -> UIElement<'_> {
+    button(label).on_press(Message::Menu(message)).into()
+}
+
+fn start_menu(menu: &Menu) -> UIElement {
+    let ids: Vec<String> = menu.pilots.iter().map(|p| p.pilot_id.clone()).collect();
+    column![
+        text("Choose the pilot").size(20),
+        pick_list(ids, menu.picked_pilot.clone(), |id| {
+            Message::Menu(MenuMessage::PilotPicked(id))
+        })
+        .placeholder("Pilot"),
+        row![
+            menu_button("Continue", MenuMessage::Continue),
+            menu_button("New pilot", MenuMessage::NewPilot),
+        ]
+        .spacing(5),
+    ]
+    .spacing(8)
+    .into()
+}
+
+/// A labelled text box. With no `on_input` it is read-only.
+fn labelled_input<'a>(
+    label: &'a str,
+    value: &'a str,
+    on_input: Option<fn(String) -> MenuMessage>,
+) -> UIElement<'a> {
+    let mut input = text_input("", value);
+    if let Some(make) = on_input {
+        input = input.on_input(move |value| Message::Menu(make(value)));
+    }
+    column![text(label).size(14), input].spacing(2).into()
+}
+
+fn pilot_form(menu: &Menu) -> UIElement {
+    let form = &menu.pilot_form;
+    let heading = if form.editing {
+        format!("Edit pilot {}", form.pilot_id)
+    } else {
+        "New pilot".to_string()
+    };
+    let id_input: Option<fn(String) -> MenuMessage> = if form.editing {
+        None
+    } else {
+        Some(MenuMessage::PilotFormId)
+    };
+    column![
+        text(heading).size(20),
+        labelled_input("Pilot ID", &form.pilot_id, id_input),
+        labelled_input(
+            "Certification level",
+            &form.certification_level,
+            Some(MenuMessage::PilotFormCertification),
+        ),
+        labelled_input(
+            "Flight hours",
+            &form.flight_hours,
+            Some(MenuMessage::PilotFormHours),
+        ),
+        labelled_input(
+            "Pilot rating",
+            &form.pilot_rating,
+            Some(MenuMessage::PilotFormRating),
+        ),
+        row![
+            menu_button("Save", MenuMessage::SavePilot),
+            menu_button("Cancel", MenuMessage::CancelForm),
+        ]
+        .spacing(5),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn merge_button(menu: &Menu) -> UIElement {
+    if menu.merge.is_some() {
+        button("Merging…").into()
+    } else {
+        menu_button("Merge flights", MenuMessage::MergeFlights)
+    }
+}
+
+fn main_window_menu(menu: &Menu) -> UIElement {
+    let pilot = menu.current_pilot.as_deref().unwrap_or("");
+    column![
+        text(format!("Pilot: {pilot}")).size(20),
+        row![
+            menu_button("New flight", MenuMessage::NewFlight),
+            menu_button("Edit pilot", MenuMessage::EditPilot),
+            menu_button("Change pilot", MenuMessage::ChangePilot),
+            merge_button(menu),
+        ]
+        .spacing(5),
+    ]
+    .spacing(8)
+    .into()
+}
+
+fn new_flight_screen(menu: &Menu) -> UIElement {
+    column![
+        text("New flight").size(20),
+        labelled_input(
+            "Flight ID",
+            &menu.flight_id_field,
+            Some(MenuMessage::FlightIdChanged),
+        ),
+        text("Mode: Capture"),
+        text("Live groups mode: not available yet (#293)").style(text::secondary),
+        text("The logger runs on this PC. To log on a second PC, start it there by hand (#264).")
+            .size(14),
+        row![
+            menu_button("Start capture", MenuMessage::StartCapture),
+            menu_button("Cancel", MenuMessage::CancelForm),
+        ]
+        .spacing(5),
+    ]
+    .spacing(8)
+    .into()
+}
+
+/// Where the logger is in getting its Samples.
+fn logger_status(state: &State, capture: &FlightCapture) -> String {
+    if state.tcp_thread_handle.is_none() {
+        "Logger: waiting for TCP to iMotions".to_string()
+    } else if !state.mirror_connected {
+        format!(
+            "Logger: waiting for it to listen on port {}",
+            capture.mirror.port
+        )
+    } else {
+        "Logger: receiving".to_string()
+    }
+}
+
+fn capturing_screen(state: &State) -> UIElement {
+    let mut lines: Vec<UIElement> = Vec::new();
+    if let Some(capture) = &state.menu.capture {
+        lines.push(
+            text(format!("Capturing Flight {}", capture.flight_id))
+                .size(20)
+                .into(),
+        );
+        lines.push(text(logger_status(state, capture)).into());
+        lines.push(text(format!("Samples written: {}", capture.samples)).into());
+        lines.push(text(format!("File: {}", capture.csv.display())).into());
+    }
+    lines.push(menu_button("Stop", MenuMessage::StopCapture));
+    column(lines).spacing(8).into()
 }

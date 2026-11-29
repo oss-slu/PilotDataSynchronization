@@ -41,6 +41,9 @@ pub(crate) enum Message {
     DisconnectMirror,
 
     SendPacket,
+
+    // Start menu, Pilot and Flight screens, Capture mode (#290)
+    Menu(crate::menu::MenuMessage),
 }
 
 pub(crate) enum ToIpcThreadMessage {}
