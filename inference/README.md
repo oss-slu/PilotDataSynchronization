@@ -19,7 +19,7 @@ inference/
     angles.py                   wrapped angular difference, shared
     paths.py                    where data/ and models/ are
     pilot_metadata.py           reads pilots.csv and flights.csv, joins each Flight's metadata onto Samples
-    capture/                    data_logger.py, replay.py
+    capture/                    data_logger.py, replay.py, merge_flights.py (rebuilds data/all_flights.csv)
     performance/                features, clustering, synthetic pilots, live groups and their CLIs
     event_classification/       OUT OF SCOPE: labeler, Random Forest, evaluation
   tests/                        mirrors pilot_inference/

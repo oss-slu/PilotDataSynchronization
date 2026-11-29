@@ -1,13 +1,15 @@
 mod bichannel;
+mod launch;
 mod message;
-// Not called from the GUI until the start menu lands (#290).
-#[allow(dead_code)]
 mod pilots;
+mod menu;
 mod state;
 mod update;
 mod view;
 
 use self::{
+    launch::ProcessLauncher,
+    menu::Menu,
     message::Message,
     state::State,
     update::update,
@@ -21,12 +23,18 @@ use iced::{
 
 fn main() -> iced::Result {
     iced::application("RELAY", update, view)
-        .window_size((450.0, 300.0))
+        .window_size((640.0, 760.0))
         .exit_on_close_request(false)
         .subscription(subscribe)
         .run_with(|| {
             // for pre-run state initialization
+            let inference_dir = std::env::current_exe()
+                .map_err(|e| format!("Could not find relay.exe's own folder: {e}"))
+                .and_then(|exe| {
+                    launch::find_inference_dir(&exe).map_err(|e| e.to_string())
+                });
             let mut state = State {
+                menu: Menu::new(inference_dir, Box::new(ProcessLauncher)),
                 ..Default::default()
             };
 

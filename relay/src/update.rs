@@ -10,7 +10,7 @@ use crate::{
     state::build_test_packet, state::IMOTIONS_ADDR_HINT, Message, State,
 };
 
-fn connect_tcp_with_validation_and_save(state: &mut State, address: String) {
+pub(crate) fn connect_tcp_with_validation_and_save(state: &mut State, address: String) {
     let trimmed = address.trim().to_string();
     match State::validate_tcp_addr(&trimmed, IMOTIONS_ADDR_HINT) {
         Ok(()) => {
@@ -95,9 +95,14 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                     FromTcpThreadMessage::MirrorConnected(address) => {
                         state.log_event(format!("Python mirror connected to {}", address));
                         state.mirror_connected = true;
+                        crate::menu::note_mirror_connected(state);
                     }
                     FromTcpThreadMessage::MirrorDisconnected(reason) => {
-                        state.log_event(format!("Python mirror stopped: {}", reason));
+                        // While a Flight waits for its logger to start, refused
+                        // attempts are expected and not worth a line each.
+                        if !crate::menu::waiting_for_logger(state) {
+                            state.log_event(format!("Python mirror stopped: {}", reason));
+                        }
                         state.mirror_connected = false;
                     }
                     FromTcpThreadMessage::MirrorLagging(reason) => {
@@ -106,9 +111,12 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
                 }
             }
 
+            crate::menu::poll(state);
+
             Task::none()
         }
         M::WindowCloseRequest(id) => {
+            crate::menu::shutdown(state);
             if let Some(ref bichannel) = state.ipc_bichannel {
                 let _ = bichannel.killswitch_engage();
             }
@@ -219,6 +227,7 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
             }
             Task::none()
         }
+        M::Menu(message) => crate::menu::update(state, message),
         M::SendPacket => {
             let connected = state.is_tcp_connected();
             let packet = build_test_packet(state);

@@ -19,6 +19,8 @@ The Python side has to read its socket continuously, on a thread of its own if i
 
 Nothing reconnects the mirror automatically. If Python restarts, press `Connect mirror` again.
 
+*Amended by #290:* this still holds for a mirror connected by hand. When the relay starts the logger itself (Capture mode), it owns that logger's lifetime, so it retries the mirror about once a second until the Flight is stopped: first while `uv` brings the logger up, and again if the mirror is dropped mid-Flight while the logger is still running. The retries run in the GUI's update loop, never on the TCP thread, so the guarantee above is unchanged. A logger that exits ends the Flight instead of being retried.
+
 `Send Packet` reaches both destinations, so it checks both links at once, and it writes a row of zeros to the logger as well as to iMotions.
 
 If the Python side later needs to run without iMotions in the same session, revisit this and promote the mirror to an equal connection.
