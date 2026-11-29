@@ -1,5 +1,8 @@
 mod bichannel;
 mod message;
+// Not called from the GUI until the start menu lands (#290).
+#[allow(dead_code)]
+mod pilots;
 mod state;
 mod update;
 mod view;

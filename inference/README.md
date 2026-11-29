@@ -18,6 +18,7 @@ inference/
   pilot_inference/              the package
     angles.py                   wrapped angular difference, shared
     paths.py                    where data/ and models/ are
+    pilot_metadata.py           reads pilots.csv and flights.csv, joins each Flight's metadata onto Samples
     capture/                    data_logger.py, replay.py
     performance/                features, clustering, synthetic pilots, live groups and their CLIs
     event_classification/       OUT OF SCOPE: labeler, Random Forest, evaluation
@@ -207,8 +208,10 @@ uv run pytest
 
 `tests/` mirrors the package: `tests/capture/` (the logger and replay), `tests/performance/`
 (deviation features, the synthetic pilot generator, performance groups including recovering the
-synthetic tiers end to end, and live groups from replayed packets to a saved CSV), `tests/event_classification/` (the labeler's heading change), and `tests/test_angles.py`
-for the angle helper.
+synthetic tiers end to end, and live groups from replayed packets to a saved CSV), `tests/event_classification/` (the labeler's heading change), `tests/test_angles.py`
+for the angle helper, and `tests/test_pilot_metadata.py` for the Pilot metadata join. `tests/fixtures/`
+holds `pilots.csv` and `flights.csv` as the relay writes them; the relay's own tests check it writes
+exactly those files, so they are the contract between the two sides.
 
 ## Out of scope: event classification
 
