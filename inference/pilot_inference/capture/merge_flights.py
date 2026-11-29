@@ -89,18 +89,20 @@ def merge_flights(flights_dir: Path = FLIGHTS_DIR, output: Path = ALL_FLIGHTS_CS
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(description="Merge per-Flight CSVs into one file.")
-    parser.add_argument("--flights-dir", type=Path, default=FLIGHTS_DIR)
-    parser.add_argument("--output", type=Path, default=ALL_FLIGHTS_CSV)
-    args = parser.parse_args(argv)
+    # No path options: the command line only ever merges the fixed data/
+    # folders, so it cannot be pointed at other files to read or overwrite.
+    parser = argparse.ArgumentParser(
+        description="Merge data/flights/*.csv into data/all_flights.csv."
+    )
+    parser.parse_args(argv)
 
     try:
-        samples = merge_flights(args.flights_dir, args.output)
+        samples = merge_flights(FLIGHTS_DIR, ALL_FLIGHTS_CSV)
     except ValueError as error:
         print(error, file=sys.stderr)
         raise SystemExit(1) from error
-    flights = len(_flight_files(args.flights_dir))
-    print(f"Wrote {samples} Samples from {flights} Flights to {args.output}")
+    flights = len(_flight_files(FLIGHTS_DIR))
+    print(f"Wrote {samples} Samples from {flights} Flights to {ALL_FLIGHTS_CSV}")
 
 
 if __name__ == "__main__":

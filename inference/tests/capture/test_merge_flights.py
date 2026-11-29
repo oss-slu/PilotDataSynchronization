@@ -79,11 +79,29 @@ def test_no_flights_is_an_error_and_writes_nothing(tmp_path):
     assert not output.exists()
 
 
-def test_the_command_line_takes_the_folders(tmp_path, capsys):
-    flights = make_flights(tmp_path)
-    output = tmp_path / "merged.csv"
+def test_the_command_line_merges_data_flights_into_all_flights(tmp_path, monkeypatch, capsys):
+    from pilot_inference.capture import merge_flights as module
 
-    main(["--flights-dir", str(flights), "--output", str(output)])
+    flights = make_flights(tmp_path)
+    output = tmp_path / "all_flights.csv"
+    monkeypatch.setattr(module, "FLIGHTS_DIR", flights)
+    monkeypatch.setattr(module, "ALL_FLIGHTS_CSV", output)
+
+    main([])
 
     assert len(output.read_text(encoding="utf-8").splitlines()) == 4
     assert "3" in capsys.readouterr().out
+
+
+# Paths from the command line would let a caller write anywhere (SonarCloud
+# S8707, path traversal). The relay's button needs only the fixed data/
+# folders, so the command line takes no paths at all.
+@pytest.mark.parametrize(
+    "argv",
+    [["--output", "elsewhere.csv"], ["--flights-dir", "elsewhere"]],
+)
+def test_the_command_line_takes_no_paths(argv):
+    with pytest.raises(SystemExit) as exit_info:
+        main(argv)
+
+    assert exit_info.value.code == 2
