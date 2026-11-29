@@ -1,6 +1,8 @@
 """The live sidecar end to end: relay packets in, samples with targets and a group out."""
 
+import csv
 import queue
+import re
 import socket
 import threading
 from datetime import datetime, timedelta, timezone
@@ -10,14 +12,16 @@ import pytest
 
 from pilot_inference.capture.replay import replay
 from pilot_inference.performance.features import METRICS, compute_features
-from pilot_inference.performance.live import LIVE_CSV_FIELDS, Instruction, LiveFlight
+from pilot_inference.performance.live import LIVE_CSV_FIELDS, Instruction, LiveFlight, load_brief
 from pilot_inference.performance.live_groups import (
+    INSTRUCTION_FIELDS,
     RelayListener,
     STOP,
     CsvLog,
     instruction_row,
     instructions_path,
     main,
+    now,
     record_samples,
     reference_cohort,
     status_line,
@@ -272,3 +276,92 @@ def test_closing_the_listener_with_no_relay_returns():
     closer.start()
     closer.join(timeout=5)
     assert not closer.is_alive()
+
+
+FOUR_STEP_BRIEF = """instruction,heading,altitude,airspeed,vertical_speed
+hold 270,270,3000,100,0
+climb 4000,,4000,,
+turn 360,360,,,
+descend 3000,,3000,,
+"""
+
+
+def flown_halfway(tmp_path, flight_id="f1"):
+    """A brief of four and an instructions file holding the first two, the second given 10 s ago."""
+    brief_path = tmp_path / "brief.csv"
+    brief_path.write_text(FOUR_STEP_BRIEF)
+    csv_path = tmp_path / "live.csv"
+    flight = LiveFlight(load_brief(brief_path), "p1", flight_id)
+    log = CsvLog(instructions_path(csv_path), INSTRUCTION_FIELDS)
+    for seconds_ago in (60, 10):
+        given_at = now() - timedelta(seconds=seconds_ago)
+        log.write(instruction_row(flight, flight.instruct(given_at), given_at))
+    log.close()
+    return brief_path, csv_path
+
+
+def run_live_groups(monkeypatch, brief_path, csv_path, flight_id, typed):
+    """main() with `typed` as the lines entered at the console."""
+    lines = iter(typed)
+    monkeypatch.setattr("builtins.input", lambda: next(lines))
+    main(["--brief", str(brief_path), "--port", "0", "--csv", str(csv_path),
+          "--pilot-id", "p1", "--flight-id", flight_id, "--interval", "3600"])
+
+
+def logged_instructions(csv_path, flight_id):
+    with instructions_path(csv_path).open(newline="", encoding="utf-8") as handle:
+        return [row for row in csv.DictReader(handle) if row["flight_id"] == flight_id]
+
+
+def test_a_restart_with_the_same_flight_id_resumes_the_brief(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["", "q"])
+
+    out = capsys.readouterr().out
+    assert "Resuming flight f1 after instruction 2/4: climb 4000" in out
+    # The climb's settle window, 30 s from 10 s ago, is still running.
+    assert re.search(r"altitude scored again in (19|20)s", out)
+    assert out.index("next: turn 360") < out.index("Instruction 3/4 given")
+    rows = logged_instructions(csv_path, "f1")
+    assert [row["number"] for row in rows] == ["1", "2", "3"]
+    assert rows[2]["instruction"] == "turn 360"
+    # The turn keeps the climb's altitude and the first instruction's airspeed.
+    assert rows[2]["target_heading"] == "360.000000"
+    assert rows[2]["target_altitude"] == "4000.000000"
+    assert rows[2]["target_airspeed"] == "100.000000"
+
+
+def test_a_new_flight_id_starts_the_brief_from_the_top(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", ["", "q"])
+
+    out = capsys.readouterr().out
+    assert "Resuming" not in out
+    assert "next: hold 270" in out
+    assert [row["instruction"] for row in logged_instructions(csv_path, "f2")] == ["hold 270"]
+    assert len(logged_instructions(csv_path, "f1")) == 2
+
+
+def test_resuming_with_a_different_brief_is_refused(tmp_path, monkeypatch):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    brief_path.write_text(FOUR_STEP_BRIEF.replace("climb 4000,,4000", "climb 5000,,5000"))
+
+    with pytest.raises(SystemExit) as refused:
+        run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["q"])
+
+    assert "f1" in str(refused.value)
+    assert "climb 4000" in str(refused.value)
+    assert len(logged_instructions(csv_path, "f1")) == 2
+
+
+def test_resuming_with_a_brief_whose_targets_changed_is_refused(tmp_path, monkeypatch):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    brief_path.write_text(FOUR_STEP_BRIEF.replace("climb 4000,,4000", "climb 4000,,4500"))
+
+    with pytest.raises(SystemExit) as refused:
+        run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["q"])
+
+    assert "altitude" in str(refused.value)
+    assert len(logged_instructions(csv_path, "f1")) == 2

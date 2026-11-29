@@ -2,7 +2,11 @@
 
 import csv
 import socket
+import subprocess
+import sys
+import textwrap
 import threading
+import time
 
 import pytest
 
@@ -119,3 +123,192 @@ def test_logged_rows_carry_the_ids(tmp_path):
         assert row["flight_id"] == "flight-3"
         assert row["altitude"] == "1200.000000"
         assert row["g_force"] == "1.030000"
+
+
+def test_a_pause_and_a_split_line_still_log_rows(tmp_path, monkeypatch):
+    """The waits that keep Ctrl+C working must not end the flight or lose data."""
+    monkeypatch.setattr(data_logger, "WAKE_INTERVAL", 0.05)
+    csv_path = tmp_path / "telemetry.csv"
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+
+    def serve_once():
+        conn, _ = listener.accept()
+        data_logger.ensure_csv(csv_path)
+        data_logger.handle_connection(conn, csv_path, "pilot-7", "flight-3")
+
+    server = threading.Thread(target=serve_once, daemon=True)
+    server.start()
+
+    stream = "".join(packet(event, value) for event, value in EVENT_ORDER).encode("ascii")
+    middle = len(stream) // 2 + 3  # inside a packet, not on a line break
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall(stream[:middle])
+        time.sleep(0.3)  # several wake intervals with nothing arriving
+        client.sendall(stream[middle:])
+    server.join(timeout=5)
+    listener.close()
+
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert len(rows) == 1
+    assert rows[0]["altitude"] == "1200.000000"
+    assert rows[0]["g_force"] == "1.030000"
+
+
+# Runs serve() in a child process and signals Ctrl+C to its main thread 1 s in,
+# the way the console does. On Windows a blocked socket call used to swallow it
+# and the logger could only be closed with its window.
+CTRL_C_CHILD = textwrap.dedent(
+    """
+    import _thread, socket, sys, tempfile, threading
+    from pathlib import Path
+    from pilot_inference.capture import data_logger
+
+    port = int(sys.argv[1])
+    relay_connects = sys.argv[2] == "connected"
+
+    def silent_relay():
+        # Connects, then sends nothing: a relay with no simulator behind it.
+        while True:
+            try:
+                held.append(socket.create_connection(("127.0.0.1", port), timeout=1))
+                return
+            except OSError:
+                pass
+
+    held = []
+    if relay_connects:
+        threading.Thread(target=silent_relay, daemon=True).start()
+    threading.Timer(1.0, _thread.interrupt_main).start()
+    try:
+        data_logger.serve("127.0.0.1", port, Path(tempfile.mkdtemp()) / "t.csv")
+    except KeyboardInterrupt:
+        sys.exit(0)
+    """
+)
+
+
+def free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+@pytest.mark.parametrize("relay", ["not connected", "connected"])
+def test_ctrl_c_stops_the_logger_while_it_waits(relay):
+    child = subprocess.run(
+        [sys.executable, "-c", CTRL_C_CHILD, str(free_port()), relay],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert child.returncode == 0, child.stderr
+
+
+class LoggerProcess:
+    """data_logger run the way the lab runs it: its own process, typed at on stdin."""
+
+    def __init__(self, csv_path, port):
+        self.process = subprocess.Popen(
+            [sys.executable, "-u", "-m", "pilot_inference.capture.data_logger",
+             "--port", str(port), "--csv", str(csv_path), "--flight-id", "flight-3"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        self.lines: list[str] = []
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+
+    def _read(self):
+        for line in self.process.stdout:
+            self.lines.append(line)
+
+    def wait_for(self, text: str, timeout: float = 10) -> None:
+        deadline = time.monotonic() + timeout
+        while not any(text in line for line in self.lines):
+            if time.monotonic() > deadline or self.process.poll() is not None:
+                self.process.kill()
+                raise AssertionError(f"never printed {text!r}:\n{''.join(self.lines)}")
+            time.sleep(0.05)
+
+    def type(self, text: str) -> None:
+        self.process.stdin.write(text)
+        self.process.stdin.flush()
+
+    def wait(self, timeout: float = 10) -> int:
+        try:
+            code = self.process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            raise AssertionError(f"still running after q:\n{''.join(self.lines)}")
+        self._reader.join(timeout=5)
+        return code
+
+
+def test_q_stops_the_logger_while_it_waits_for_the_relay(tmp_path):
+    logger = LoggerProcess(tmp_path / "t.csv", free_port())
+    logger.wait_for("Listening")
+    logger.type("q\n")
+    assert logger.wait() == 0, "".join(logger.lines)
+    assert any("Stopped" in line for line in logger.lines)
+
+
+def test_q_stops_the_logger_mid_stream_without_losing_a_row(tmp_path):
+    csv_path = tmp_path / "t.csv"
+    port = free_port()
+    logger = LoggerProcess(csv_path, port)
+    logger.wait_for("Listening")
+    sample = "".join(packet(event, value) for event, value in EVENT_ORDER).encode("ascii")
+    sent = []
+    closed = threading.Event()
+
+    def stream():
+        # A relay at 20 Hz that keeps sending until the logger hangs up.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as relay:
+            try:
+                while True:
+                    relay.sendall(sample)
+                    sent.append(time.monotonic())
+                    time.sleep(0.05)
+            except OSError:
+                closed.set()
+
+    threading.Thread(target=stream, daemon=True).start()
+    logger.wait_for("Relay connected")
+    time.sleep(1.0)
+    sent_well_before_q = len(sent)
+    time.sleep(0.5)
+    logger.type("q\n")
+
+    assert logger.wait() == 0, "".join(logger.lines)
+    assert closed.wait(5), "the logger did not end the relay connection"
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    assert sent_well_before_q <= len(rows) <= len(sent)
+    assert all(row["altitude"] == "1200.000000" and row["g_force"] == "1.030000" for row in rows)
+    assert all(row["flight_id"] == "flight-3" for row in rows)
+
+
+def test_with_no_console_the_logger_keeps_logging(tmp_path):
+    """The relay window starts the logger with stdin closed; that must not stop it."""
+    csv_path = tmp_path / "t.csv"
+    port = free_port()
+    logger = LoggerProcess(csv_path, port)
+    logger.wait_for("Listening")
+    logger.process.stdin.close()
+    time.sleep(1.0)
+    try:
+        assert logger.process.poll() is None, "".join(logger.lines)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as relay:
+            relay.sendall("".join(packet(e, v) for e, v in EVENT_ORDER).encode("ascii"))
+        logger.wait_for("Relay disconnected")
+        with csv_path.open(newline="", encoding="utf-8") as handle:
+            assert len(list(csv.DictReader(handle))) == 1
+    finally:
+        logger.process.kill()
+        logger.process.wait(timeout=5)
