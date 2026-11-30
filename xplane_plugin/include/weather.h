@@ -54,13 +54,12 @@ inline constexpr std::array<const char *, FIELD_COUNT> DATAREFS = {
 // the value of DATAREFS[i], or std::nullopt when that dataref was not found.
 // A missing one is sent as NaN, never 0: 0 is real weather (calm wind, 0 C), so
 // a 0 standing in for "missing" would look like a real value (#185).
-template <typename Read>
-std::array<float, FIELD_COUNT> read_all(Read read) {
+template <typename Read> std::array<float, FIELD_COUNT> read_all(Read read) {
   std::array<float, FIELD_COUNT> values{};
   for (std::size_t i = 0; i < FIELD_COUNT; ++i) {
     std::optional<float> value = read(i);
-    values[i] = value.has_value() ? *value
-                                  : std::numeric_limits<float>::quiet_NaN();
+    values[i] =
+        value.has_value() ? *value : std::numeric_limits<float>::quiet_NaN();
   }
   return values;
 }

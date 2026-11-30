@@ -150,8 +150,8 @@ static const std::size_t WEATHER_START = 16;
 vector<float> read_sample() {
   float flightmodelYaw = XPLMGetDataf(yawFlightmodelRef);
   float flightmodelGVert = XPLMGetDataf(gforceVerticalRef);
-  std::array<float, weather::FIELD_COUNT> weatherValues = weather::read_all(
-      [](std::size_t i) -> std::optional<float> {
+  std::array<float, weather::FIELD_COUNT> weatherValues =
+      weather::read_all([](std::size_t i) -> std::optional<float> {
         if (weatherRefs[i] == NULL) {
           return std::nullopt;
         }
@@ -188,27 +188,21 @@ void send_sample() {
     // The weather values start at WEATHER_START, after the paired values. This
     // is the only per-sample line in Log.txt, so the weather is read from here.
     char dbg[640];
-    std::snprintf(dbg, sizeof(dbg),
-                  "[PDS PLUGIN] Send -> alt=%.3f/%.3f air=%.3f/%.3f "
-                  "vv=%.3f/%.3f hdg=%.3f/%.3f (flightmodel/pilot) "
-                  "wx=wind %.2f m/s @ %.0f degT, vis %.0f m, temp %.1f C, "
-                  "baro %.2f inHg, cloud cov %.0f/%.0f/%.0f base "
-                  "%.0f/%.0f/%.0f m, rain %.2f\n",
-                  send_to_baton[0], send_to_baton[1], send_to_baton[2],
-                  send_to_baton[3], send_to_baton[4], send_to_baton[5],
-                  send_to_baton[6], send_to_baton[7],
-                  send_to_baton[WEATHER_START + 0],
-                  send_to_baton[WEATHER_START + 1],
-                  send_to_baton[WEATHER_START + 2],
-                  send_to_baton[WEATHER_START + 3],
-                  send_to_baton[WEATHER_START + 4],
-                  send_to_baton[WEATHER_START + 5],
-                  send_to_baton[WEATHER_START + 6],
-                  send_to_baton[WEATHER_START + 7],
-                  send_to_baton[WEATHER_START + 8],
-                  send_to_baton[WEATHER_START + 9],
-                  send_to_baton[WEATHER_START + 10],
-                  send_to_baton[WEATHER_START + 11]);
+    std::snprintf(
+        dbg, sizeof(dbg),
+        "[PDS PLUGIN] Send -> alt=%.3f/%.3f air=%.3f/%.3f "
+        "vv=%.3f/%.3f hdg=%.3f/%.3f (flightmodel/pilot) "
+        "wx=wind %.2f m/s @ %.0f degT, vis %.0f m, temp %.1f C, "
+        "baro %.2f inHg, cloud cov %.0f/%.0f/%.0f base "
+        "%.0f/%.0f/%.0f m, rain %.2f\n",
+        send_to_baton[0], send_to_baton[1], send_to_baton[2], send_to_baton[3],
+        send_to_baton[4], send_to_baton[5], send_to_baton[6], send_to_baton[7],
+        send_to_baton[WEATHER_START + 0], send_to_baton[WEATHER_START + 1],
+        send_to_baton[WEATHER_START + 2], send_to_baton[WEATHER_START + 3],
+        send_to_baton[WEATHER_START + 4], send_to_baton[WEATHER_START + 5],
+        send_to_baton[WEATHER_START + 6], send_to_baton[WEATHER_START + 7],
+        send_to_baton[WEATHER_START + 8], send_to_baton[WEATHER_START + 9],
+        send_to_baton[WEATHER_START + 10], send_to_baton[WEATHER_START + 11]);
     XPLMDebugString(dbg);
   }
   baton->send(send_to_baton);

@@ -45,13 +45,15 @@ TEST(WeatherDatarefs, AreTheXPlane11NamesInWireOrder) {
 }
 
 TEST(ReadWeather, SendsEveryValueInDatarefOrder) {
-  auto values = weather::read_all([](std::size_t index) -> std::optional<float> {
-    return static_cast<float>(index) + 0.5f;
-  });
+  auto values =
+      weather::read_all([](std::size_t index) -> std::optional<float> {
+        return static_cast<float>(index) + 0.5f;
+      });
 
   ASSERT_EQ(values.size(), weather::FIELD_COUNT);
   for (std::size_t i = 0; i < values.size(); ++i) {
-    EXPECT_FLOAT_EQ(values[i], static_cast<float>(i) + 0.5f) << "at position " << i;
+    EXPECT_FLOAT_EQ(values[i], static_cast<float>(i) + 0.5f)
+        << "at position " << i;
   }
 }
 
@@ -70,7 +72,8 @@ TEST(ReadWeather, AsksForEachDatarefOnce) {
 
 // Calm wind and 0 °C are real weather, so a value of 0 must arrive as 0.
 TEST(ReadWeather, AZeroValueIsSentAsZero) {
-  auto values = weather::read_all([](std::size_t) -> std::optional<float> { return 0.0f; });
+  auto values = weather::read_all(
+      [](std::size_t) -> std::optional<float> { return 0.0f; });
 
   for (std::size_t i = 0; i < values.size(); ++i) {
     EXPECT_FALSE(std::isnan(values[i])) << "at position " << i;
@@ -82,12 +85,13 @@ TEST(ReadWeather, AZeroValueIsSentAsZero) {
 // weather 0 is a real value, so a missing one is sent as NaN instead.
 TEST(ReadWeather, AMissingDatarefIsSentAsNaNNotZero) {
   const std::size_t missing = 3; // temperature
-  auto values = weather::read_all([](std::size_t index) -> std::optional<float> {
-    if (index == missing) {
-      return std::nullopt;
-    }
-    return 7.0f;
-  });
+  auto values =
+      weather::read_all([](std::size_t index) -> std::optional<float> {
+        if (index == missing) {
+          return std::nullopt;
+        }
+        return 7.0f;
+      });
 
   EXPECT_TRUE(std::isnan(values[missing]));
   for (std::size_t i = 0; i < values.size(); ++i) {
@@ -98,8 +102,8 @@ TEST(ReadWeather, AMissingDatarefIsSentAsNaNNotZero) {
 }
 
 TEST(ReadWeather, NoDatarefsFoundIsAllNaN) {
-  auto values =
-      weather::read_all([](std::size_t) -> std::optional<float> { return std::nullopt; });
+  auto values = weather::read_all(
+      [](std::size_t) -> std::optional<float> { return std::nullopt; });
 
   for (std::size_t i = 0; i < values.size(); ++i) {
     EXPECT_TRUE(std::isnan(values[i])) << "at position " << i;
