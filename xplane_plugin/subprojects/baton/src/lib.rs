@@ -7,7 +7,7 @@ Keep in mind that what is shown here is not entirely typical of Rust code, as th
 in order to facilitate the aforementioned interoperability.
 */
 
-use crossbeam::channel::{unbounded, Receiver, Sender};
+use crossbeam::channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use cxx::CxxVector;
 use interprocess::local_socket::{
     prelude::*, GenericFilePath, GenericNamespaced, NameType, Stream, ToFsName, ToNsName,
@@ -29,6 +29,14 @@ const LOG_NAME: &str = "baton_debug.log";
 const OLD_LOG_NAME: &str = "baton_debug.old.log";
 /// How often the send loop writes a "sent N samples" line, instead of one line per sample.
 const SAMPLE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// Time given to the relay to create its listener before the first attempt.
+const RELAY_STARTUP_WAIT: Duration = Duration::from_secs(2);
+/// The pause after the first failed connection attempt. It doubles after each
+/// failure, up to MAX_RETRY_DELAY, and stays there for as long as the plugin is enabled.
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(500);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
+/// The pause before reconnecting after a connection to the relay ended.
+const RECONNECT_PAUSE: Duration = Duration::from_secs(1);
 
 // Helper to log to a file that X-Plane can access
 fn log_to_file(message: &str) {
@@ -98,11 +106,16 @@ const HANDSHAKE_POLL: Duration = Duration::from_millis(10);
 ///
 /// `buffer` carries over between tries, so a line split across reads is
 /// assembled rather than lost.
+///
+/// `log_failures` turns the two failure log lines off. A relay that never
+/// answers is retried for as long as the plugin is enabled (#256), and one line
+/// per try would fill the log again (#262).
 fn await_greeting<R: BufRead>(
     conn: &mut R,
     buffer: &mut String,
     attempts: u32,
     poll: Duration,
+    log_failures: bool,
 ) -> Option<String> {
     for _ in 0..attempts {
         match conn.read_line(buffer) {
@@ -115,17 +128,180 @@ fn await_greeting<R: BufRead>(
             Ok(_) => thread::sleep(poll),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(poll),
             Err(e) => {
-                log_to_file(&format!(
-                    "Failed to read server response: {} (kind: {:?})",
-                    e,
-                    e.kind()
-                ));
+                if log_failures {
+                    log_to_file(&format!(
+                        "Failed to read server response: {} (kind: {:?})",
+                        e,
+                        e.kind()
+                    ));
+                }
                 return None;
             }
         }
     }
-    log_to_file("Timeout waiting for server response");
+    if log_failures {
+        log_to_file("Timeout waiting for server response");
+    }
     None
+}
+
+/// Wait up to `delay`, but return early if baton is being stopped.
+///
+/// Returns true when `stop()` has signalled (or the `Baton` is gone), and false
+/// once the delay has passed. This replaces `thread::sleep` in the connect
+/// loop, so disabling the plugin while it is still looking for the relay
+/// returns at once instead of after the remaining retries (#256).
+///
+/// Samples that arrive while waiting are stale, since nothing is connected, so
+/// they are discarded.
+fn wait_or_stop(rx: &Receiver<ChannelSignal>, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(left) {
+            Ok(ChannelSignal::Stop) => return true,
+            Ok(ChannelSignal::Send(_)) => {}
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => return true,
+        }
+    }
+}
+
+/// How one connection to the relay ended.
+enum SessionEnd {
+    /// `stop()` was called. The thread should exit.
+    Stopped,
+    /// The handshake failed or the connection broke. The thread should reconnect.
+    Lost,
+}
+
+/// Tell the relay we are going away. Best effort: the relay may already be gone.
+fn say_goodbye(conn: &mut BufReader<Stream>) {
+    let _ = conn.get_mut().write_all(b"SHUTDOWN\n");
+    let _ = conn.get_mut().flush();
+}
+
+/// Run one connection to the relay: the handshake, the frequency test, then the
+/// send loop. Returns when `stop()` is called or the connection is lost.
+///
+/// `verbose` controls the log lines written before the handshake succeeds. When
+/// the relay keeps accepting the connection but never completes the handshake,
+/// the thread tries again and again, and `verbose` is how the caller keeps that
+/// from filling the log. Everything after a successful handshake is always logged.
+fn run_connection(
+    conn: Stream,
+    rx: &Receiver<ChannelSignal>,
+    connected: &AtomicBool,
+    verbose: bool,
+) -> SessionEnd {
+    let say = |message: &str| {
+        if verbose {
+            log_to_file(message);
+        }
+    };
+
+    say("Setting socket to non-blocking mode");
+    if let Err(e) = conn.set_nonblocking(true) {
+        say(&format!("Failed to set non-blocking mode: {}", e));
+        return SessionEnd::Lost;
+    }
+
+    // immediately "shadow" the Stream we create, wrapping it in a BufReader.
+    // "shadowing" lets you re-use variable names. for more, see the Rust Book chapter 3.1.
+    let mut conn = BufReader::new(conn);
+
+    // BufReader doesn't implement the Write Trait, so we use `get_mut()` to obtain
+    // a mutable reference to the Stream that the BufReader wraps. We write using that Stream.
+    // See the Rust Book chapter 4 if you are unfamiliar with references.
+    say("Sending greeting message");
+    if let Err(e) = conn.get_mut().write_all(b"Hello, from the baton prototype (Rust lib called from C++)\n") {
+        say(&format!("Failed to send greeting: {} (kind: {:?})", e, e.kind()));
+        return SessionEnd::Lost;
+    }
+
+    if let Err(e) = conn.get_mut().flush() {
+        say(&format!("Failed to flush after greeting: {} (kind: {:?})", e, e.kind()));
+        return SessionEnd::Lost;
+    }
+
+    // read the contents from the stream into the buffer -- we don't need a mutable reference here
+    // like above because BufReader implements the Read Trait.
+    say("Waiting for server response");
+    let mut buffer = String::with_capacity(128);
+    match await_greeting(&mut conn, &mut buffer, HANDSHAKE_ATTEMPTS, HANDSHAKE_POLL, verbose) {
+        Some(greeting) => log_to_file(&format!("Server answered: {}", greeting)),
+        None => return SessionEnd::Lost,
+    }
+    buffer.clear();
+    connected.store(true, Ordering::Release);
+
+    // send a bunch of data for the frequency test in one-second intervals
+    log_to_file("Starting test data transmission");
+    for i in 0..3 {
+        for _j in 0..5 {
+            if let Err(e) = conn.get_mut().write_all(b"0\n") {
+                log_to_file(&format!("Test data send error: {} (kind: {:?})", e, e.kind()));
+                return SessionEnd::Lost;
+            }
+        }
+        if let Err(e) = conn.get_mut().flush() {
+            log_to_file(&format!("Test data flush error: {} (kind: {:?})", e, e.kind()));
+            return SessionEnd::Lost;
+        }
+        log_to_file(&format!("Sent test batch {}/3", i + 1));
+        if wait_or_stop(rx, Duration::from_secs(1)) {
+            log_to_file("Received stop signal");
+            say_goodbye(&mut conn);
+            return SessionEnd::Stopped;
+        }
+    }
+
+    log_to_file("Entering main send loop");
+    // Samples are not logged one by one: at 20 Hz that fills the log in
+    // minutes. Count them and report every SAMPLE_REPORT_INTERVAL.
+    let mut sent_since_report: u32 = 0;
+    let mut last_report = Instant::now();
+    // Continuously send values
+    loop {
+        for message in rx.try_iter() {
+            match message {
+                ChannelSignal::Send(n) => {
+                    let s: String = format!("{n}\n");
+                    match conn.get_mut().write_all(s.as_bytes()) {
+                        Ok(_) => match conn.get_mut().flush() {
+                            Ok(_) => {
+                                sent_since_report += 1;
+                            }
+                            Err(e) => {
+                                log_to_file(&format!("Flush error: {} (kind: {:?})", e, e.kind()));
+                                return SessionEnd::Lost;
+                            }
+                        },
+                        Err(e) => {
+                            log_to_file(&format!("Send error: {} (kind: {:?})", e, e.kind()));
+                            return SessionEnd::Lost;
+                        }
+                    }
+                }
+                ChannelSignal::Stop => {
+                    log_to_file("Received stop signal");
+                    say_goodbye(&mut conn);
+                    return SessionEnd::Stopped;
+                }
+            }
+        }
+        if sent_since_report > 0 && last_report.elapsed() >= SAMPLE_REPORT_INTERVAL {
+            log_to_file(&format!(
+                "Sent {} samples in the last {:.1?}",
+                sent_since_report,
+                last_report.elapsed()
+            ));
+            sent_since_report = 0;
+            last_report = Instant::now();
+        }
+        // Small sleep to avoid busy-spinning and allow OS to schedule writes
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 // This defines the interface for the C++ codegen. This is where functions are exposed to the C++ side.
@@ -181,8 +357,11 @@ impl Baton {
 
             // IMPORTANT: Give the relay time to fully initialize the named pipe listener
             log_to_file("Waiting 2 seconds for relay to initialize...");
-            thread::sleep(Duration::from_secs(2));
-            
+            if wait_or_stop(&rx, RELAY_STARTUP_WAIT) {
+                log_to_file("Stopped before connecting");
+                return;
+            }
+
             // OS-dependent abstraction - ensure we use the SAME type as relay
             let name = if GenericNamespaced::is_supported() {
                 log_to_file("Using GenericNamespaced (Windows Named Pipe)");
@@ -197,131 +376,69 @@ impl Baton {
             // Debug: show the concrete socket name/identifier the baton will try to connect to
             log_to_file(&format!("Attempting to connect to socket: {:?}", name.borrow()));
 
-            // Connection retry loop with an exponential backoff capped at 5 seconds
-            let mut retry_delay = Duration::from_millis(500);
-            let mut retry_count = 0;
-            let conn = loop {
-                match Stream::connect(name.borrow()) {
-                    Ok(stream) => {
-                        log_to_file(&format!("Successfully connected to socket: {:?}", name.borrow()));
-                        break stream
-                    },
-                    Err(e) => {
-                        retry_count += 1;
-                        log_to_file(&format!("Failed to connect (attempt {}): {} (kind: {:?}). Retrying in {:?}...", 
-                            retry_count, e, e.kind(), retry_delay));
-                        thread::sleep(retry_delay);
-                        retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
-                        
-                        // Give up after 20 attempts
-                        if retry_count >= 20 {
-                            log_to_file("Too many connection attempts, giving up");
-                            return;
+            // One pass of this loop per connection to the relay. The thread only
+            // ends when stop() is called (#256): it keeps looking for the relay, and
+            // goes back to looking for it after a failed handshake or a lost connection.
+            // Sessions in a row that ended before the handshake finished. While the
+            // relay keeps accepting the connection but never answers (#255), every
+            // pass would otherwise write several log lines, so only the first few
+            // and then about every 12th are logged in full.
+            let mut sessions_lost: u32 = 0;
+            loop {
+                let verbose = sessions_lost < 5 || sessions_lost % 12 == 0;
+
+                // Retry with an exponential backoff capped at MAX_RETRY_DELAY. Every wait
+                // is also a check for stop(), so disabling the plugin never has to sit
+                // out the remaining retries.
+                let mut retry_delay = INITIAL_RETRY_DELAY;
+                let mut attempt: u32 = 0;
+                let conn = loop {
+                    match Stream::connect(name.borrow()) {
+                        Ok(stream) => {
+                            if verbose {
+                                log_to_file(&format!("Successfully connected to socket: {:?}", name.borrow()));
+                            }
+                            break stream;
+                        }
+                        Err(e) => {
+                            attempt += 1;
+                            // With no limit on retries, logging each one would fill the log
+                            // (#262): the first few, then about once a minute.
+                            if attempt <= 5 || attempt % 12 == 0 {
+                                log_to_file(&format!(
+                                    "Failed to connect (attempt {}): {} (kind: {:?}). Retrying in {:?}...",
+                                    attempt, e, e.kind(), retry_delay
+                                ));
+                            }
+                            if attempt == 5 {
+                                log_to_file("Still no relay. Logging every 12th attempt from here on, and retrying until the plugin is disabled");
+                            }
+                            if wait_or_stop(&rx, retry_delay) {
+                                log_to_file("Stopped while waiting for the relay");
+                                return;
+                            }
+                            retry_delay = (retry_delay * 2).min(MAX_RETRY_DELAY);
                         }
                     }
                 };
-            };
 
-            log_to_file("Setting socket to non-blocking mode");
-            if let Err(e) = conn.set_nonblocking(true) {
-                log_to_file(&format!("Failed to set non-blocking mode: {}", e));
-                return;
-            }
-
-            // immediately "shadow" the Stream we create, wrapping it in a BufReader.
-            // "shadowing" lets you re-use variable names. for more, see the Rust Book chapter 3.1.
-            let mut conn = BufReader::new(conn);
-
-            // BufReader doesn't implement the Write Trait, so we use `get_mut()` to obtain
-            // a mutable reference to the Stream that the BufReader wraps. We write using that Stream.
-            // See the Rust Book chapter 4 if you are unfamiliar with references.
-            log_to_file("Sending greeting message");
-            if let Err(e) = conn.get_mut().write_all(b"Hello, from the baton prototype (Rust lib called from C++)\n") {
-                log_to_file(&format!("Failed to send greeting: {} (kind: {:?})", e, e.kind()));
-                return;
-            }
-            
-            if let Err(e) = conn.get_mut().flush() {
-                log_to_file(&format!("Failed to flush after greeting: {} (kind: {:?})", e, e.kind()));
-                return;
-            }
-
-            // read the contents from the stream into the buffer -- we don't need a mutable reference here
-            // like above because BufReader implements the Read Trait.
-            log_to_file("Waiting for server response");
-            let mut buffer = String::with_capacity(128);
-            match await_greeting(&mut conn, &mut buffer, HANDSHAKE_ATTEMPTS, HANDSHAKE_POLL) {
-                Some(greeting) => log_to_file(&format!("Server answered: {}", greeting)),
-                None => return,
-            }
-            buffer.clear();
-            connected.store(true, Ordering::Release);
-
-            // send a bunch of data for the frequency test in one-second intervals
-            log_to_file("Starting test data transmission");
-            for i in 0..3 {
-                for _j in 0..5 {
-                    if let Err(e) = conn.get_mut().write_all(b"0\n") {
-                        log_to_file(&format!("Test data send error: {} (kind: {:?})", e, e.kind()));
-                        return;
-                    }
-                }
-                if let Err(e) = conn.get_mut().flush() {
-                    log_to_file(&format!("Test data flush error: {} (kind: {:?})", e, e.kind()));
-                    return;
-                }
-                log_to_file(&format!("Sent test batch {}/3", i + 1));
-                thread::sleep(Duration::from_secs(1));
-            }
-
-            log_to_file("Entering main send loop");
-            // Samples are not logged one by one: at 20 Hz that fills the log in
-            // minutes. Count them and report every SAMPLE_REPORT_INTERVAL.
-            let mut sent_since_report: u32 = 0;
-            let mut last_report = Instant::now();
-            // Continuously send values
-            loop {
-                for message in rx.try_iter() {
-                    match message {
-                        ChannelSignal::Send(n) => {
-                            let s: String = format!("{n}\n");
-                            match conn.get_mut().write_all(s.as_bytes()) {
-                                Ok(_) => {
-                                    match conn.get_mut().flush() {
-                                        Ok(_) => {
-                                            sent_since_report += 1;
-                                        }
-                                        Err(e) => {
-                                            log_to_file(&format!("Flush error: {} (kind: {:?})", e, e.kind()));
-                                            return;
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    log_to_file(&format!("Send error: {} (kind: {:?})", e, e.kind()));
-                                    return;
-                                }
-                            }
+                let end = run_connection(conn, &rx, &connected, verbose);
+                // The flag is only set once the handshake has finished.
+                let was_connected = connected.load(Ordering::Acquire);
+                connected.store(false, Ordering::Release);
+                match end {
+                    SessionEnd::Stopped => return,
+                    SessionEnd::Lost => {
+                        sessions_lost = if was_connected { 0 } else { sessions_lost + 1 };
+                        if was_connected || verbose {
+                            log_to_file("Connection to the relay ended. Looking for the relay again");
                         }
-                        ChannelSignal::Stop => {
-                            log_to_file("Received stop signal");
-                            let _ = conn.get_mut().write_all("SHUTDOWN\n".as_bytes());
-                            let _ = conn.get_mut().flush();
+                        if wait_or_stop(&rx, RECONNECT_PAUSE) {
+                            log_to_file("Stopped while waiting to reconnect");
                             return;
                         }
                     }
                 }
-                if sent_since_report > 0 && last_report.elapsed() >= SAMPLE_REPORT_INTERVAL {
-                    log_to_file(&format!(
-                        "Sent {} samples in the last {:.1?}",
-                        sent_since_report,
-                        last_report.elapsed()
-                    ));
-                    sent_since_report = 0;
-                    last_report = Instant::now();
-                }
-                // Small sleep to avoid busy-spinning and allow OS to schedule writes
-                thread::sleep(Duration::from_millis(10));
             }
         });
 
@@ -412,7 +529,7 @@ mod tests {
     fn run(steps: Vec<std::io::Result<&'static str>>, attempts: u32) -> Option<String> {
         let mut reader = BufReader::new(ScriptedReader { steps });
         let mut buffer = String::new();
-        await_greeting(&mut reader, &mut buffer, attempts, Duration::from_millis(0))
+        await_greeting(&mut reader, &mut buffer, attempts, Duration::from_millis(0), true)
     }
 
     // #254: on Windows an empty pipe reads as Ok(0), so giving up on it meant
@@ -491,5 +608,42 @@ mod tests {
         assert!(!dir.join(LOG_NAME).exists());
         assert!(!dir.join(OLD_LOG_NAME).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #256: the connect loop waits on the stop channel, not on thread::sleep, so
+    // stop() does not have to sit out the retries.
+    #[test]
+    fn a_stop_signal_ends_the_wait_at_once() {
+        let (tx, rx) = unbounded();
+        tx.send(ChannelSignal::Stop).unwrap();
+        let started = Instant::now();
+        assert!(wait_or_stop(&rx, Duration::from_secs(30)));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_wait_runs_to_the_end_when_nobody_stops_it() {
+        let (_tx, rx) = unbounded::<ChannelSignal>();
+        let started = Instant::now();
+        assert!(!wait_or_stop(&rx, Duration::from_millis(100)));
+        assert!(started.elapsed() >= Duration::from_millis(90));
+    }
+
+    // Samples queued while nothing is connected are stale; they must not cut the wait short.
+    #[test]
+    fn a_stale_sample_does_not_cut_the_wait_short() {
+        let (tx, rx) = unbounded();
+        tx.send(ChannelSignal::Send(";1;2".to_string())).unwrap();
+        let started = Instant::now();
+        assert!(!wait_or_stop(&rx, Duration::from_millis(100)));
+        assert!(started.elapsed() >= Duration::from_millis(90));
+    }
+
+    // A Baton that is dropped without stop() must not leave the thread waiting forever.
+    #[test]
+    fn a_dropped_sender_ends_the_wait() {
+        let (tx, rx) = unbounded::<ChannelSignal>();
+        drop(tx);
+        assert!(wait_or_stop(&rx, Duration::from_secs(30)));
     }
 }
