@@ -2,6 +2,7 @@
 
 import pytest
 
+from pilot_inference.capture.data_logger import CSV_FIELDS, TELEMETRY_FIELDS, WEATHER_FIELDS
 from pilot_inference.capture.merge_flights import main, merge_flights
 
 HEADER = "timestamp,pilot_id,flight_id,altitude\n"
@@ -105,3 +106,68 @@ def test_the_command_line_takes_no_paths(argv):
         main(argv)
 
     assert exit_info.value.code == 2
+
+
+# --- Flights logged before Weather (#292) ------------------------------------
+
+
+BEFORE_WEATHER = ",".join(["timestamp", "pilot_id", "flight_id", *TELEMETRY_FIELDS])
+WITH_WEATHER = ",".join(CSV_FIELDS)
+OLD_ROW = "2026-11-01T10:00:00.000Z,P01,OLD," + ",".join(["1.000000"] * len(TELEMETRY_FIELDS))
+NEW_ROW = (
+    "2026-12-01T10:00:00.000Z,P02,NEW,"
+    + ",".join(["1.000000"] * len(TELEMETRY_FIELDS))
+    + ","
+    + ",".join(["2.000000"] * len(WEATHER_FIELDS))
+)
+
+
+def write_flight(flights, name: str, header: str, row: str) -> None:
+    (flights / name).write_text(f"{header}\n{row}\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "old_name, new_name",
+    [("A_old.csv", "B_new.csv"), ("B_old.csv", "A_new.csv")],
+    ids=["older-flight-first", "newer-flight-first"],
+)
+def test_a_flight_logged_before_weather_is_merged_with_blank_weather(tmp_path, old_name, new_name):
+    flights = tmp_path / "flights"
+    flights.mkdir()
+    write_flight(flights, old_name, BEFORE_WEATHER, OLD_ROW)
+    write_flight(flights, new_name, WITH_WEATHER, NEW_ROW)
+    output = tmp_path / "all_flights.csv"
+
+    written = merge_flights(flights, output)
+
+    assert written == 2
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == WITH_WEATHER
+    assert OLD_ROW + "," * len(WEATHER_FIELDS) in lines[1:]
+    assert NEW_ROW in lines[1:]
+
+
+def test_flights_all_logged_before_weather_merge_as_they_are(tmp_path):
+    """Nothing in them has weather, so no weather columns are made up."""
+    flights = tmp_path / "flights"
+    flights.mkdir()
+    write_flight(flights, "A.csv", BEFORE_WEATHER, OLD_ROW)
+    write_flight(flights, "B.csv", BEFORE_WEATHER, OLD_ROW.replace("OLD", "OLD2"))
+    output = tmp_path / "all_flights.csv"
+
+    merge_flights(flights, output)
+
+    lines = output.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == BEFORE_WEATHER
+    assert lines[1] == OLD_ROW
+
+
+def test_a_flight_missing_other_columns_than_weather_is_still_an_error(tmp_path):
+    flights = tmp_path / "flights"
+    flights.mkdir()
+    write_flight(flights, "A.csv", WITH_WEATHER, NEW_ROW)
+    no_g_force = ",".join(["timestamp", "pilot_id", "flight_id", *TELEMETRY_FIELDS[:-1]])
+    write_flight(flights, "B.csv", no_g_force, OLD_ROW.rsplit(",", 1)[0])
+
+    with pytest.raises(ValueError, match="B.csv"):
+        merge_flights(flights, tmp_path / "all_flights.csv")

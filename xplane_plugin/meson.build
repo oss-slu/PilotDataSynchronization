@@ -76,3 +76,12 @@ test_exe = executable(
   cpp_args: test_args,
 )
 test('test_threading_tools', test_exe)
+
+weather_test_exe = executable(
+  'test_weather',
+  'tests/test_weather.cpp',
+  include_directories: inc,
+  dependencies: [gtest_dep, gtest_main_dep],
+  cpp_args: test_args,
+)
+test('test_weather', weather_test_exe)

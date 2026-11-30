@@ -3,8 +3,10 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from pilot_inference.capture.data_logger import WEATHER_FIELDS
 from pilot_inference.performance.features import METRICS
 from pilot_inference.performance.live import (
+    LIVE_CSV_FIELDS,
     MAX_SAMPLE_GAP_SECONDS,
     Instruction,
     LiveFlight,
@@ -240,3 +242,28 @@ def test_a_snapshot_does_not_move_as_the_flight_goes_on():
     assert snapshot.given == 1
     assert snapshot.pilot_features()["altitude_bias"].iloc[0] == pytest.approx(10.0)
     assert snapshot.scored_seconds_by_factor["altitude"] == pytest.approx(0.05)
+
+
+# --- Weather (#292) ------------------------------------------------------------
+
+
+def test_the_live_csv_has_the_loggers_weather_columns():
+    assert all(column in LIVE_CSV_FIELDS for column in WEATHER_FIELDS)
+
+
+def test_a_sample_keeps_its_weather_in_the_saved_row():
+    flight = two_holds()
+    weather = {column: float(i) for i, column in enumerate(WEATHER_FIELDS)}
+
+    row = flight.add_sample(sample(**weather), at(0))
+
+    assert {column: row[column] for column in WEATHER_FIELDS} == weather
+
+
+def test_a_sample_without_weather_saves_it_as_missing():
+    """An older plugin sends none; the live CSV writes NaN as a blank cell."""
+    flight = two_holds()
+
+    row = flight.add_sample(sample(), at(0))
+
+    assert all(math.isnan(row[column]) for column in WEATHER_FIELDS), row

@@ -1,12 +1,16 @@
 """
 Send a telemetry CSV to a listener the way the relay would, to test without X-Plane.
 
-Each row becomes the relay's eight packets in the relay's order
-(packets_for_fields in relay/src/state.rs), so data_logger and live_groups read
-it exactly like a live flight. A telemetry column the CSV lacks is sent as 0:
-synthetic telemetry has no roll, pitch, yaw or g_force. Target columns are not
-sent, because the relay carries none; --brief-out writes them as a brief to
-start live_groups with, and exits without sending.
+Each row becomes the relay's packets in the relay's order
+(packets_for_fields in relay/src/state.rs): a WeatherSync entry first when the
+CSV has the weather columns, then the eight flight entries, so data_logger and
+live_groups read it exactly like a live flight. A telemetry column the CSV lacks
+is sent as 0: synthetic telemetry has no roll, pitch, yaw or g_force. Weather is
+not treated that way: 0 is real weather, so a CSV without the weather columns
+sends no WeatherSync, like an older plugin, and a blank weather cell is sent as
+NaN, a value X-Plane could not read. Target columns are not sent, because the
+relay carries none; --brief-out writes them as a brief to start live_groups
+with, and exits without sending.
 
 Rows are sent as they are. The committed CSVs in data/ predate #196, so their
 altitude and velocity are mis-scaled (docs/telemetry_schema.md section 1);
@@ -19,12 +23,14 @@ Usage (from inference/, after uv sync):
 from __future__ import annotations
 
 import argparse
+import math
 import socket
 import time
 from pathlib import Path
 
 import pandas as pd
 
+from pilot_inference.capture.data_logger import WEATHER_EVENT, WEATHER_FIELDS
 from pilot_inference.performance.features import METRICS, TARGET_COLUMN
 
 # The relay's send order, not the CSV's column order.
@@ -42,7 +48,9 @@ RELAY_EVENTS = [
 
 def packets_for_row(row: dict) -> list[str]:
     """
-    One sample as the relay's iMotions packets.
+    One sample as the relay's iMotions packets: the weather entry first when
+    the row has every weather column, then the eight flight entries. A row
+    without the weather columns gets no weather entry, never zeros.
 
     Each entry carries two values, FlightModel* then Pilot*. A recorded CSV
     holds pilot readings only, so the value goes in the pilot slot and is
@@ -51,6 +59,13 @@ def packets_for_row(row: dict) -> list[str]:
     value, as data_logger.parse_packet does.
     """
     packets = []
+    if all(column in row for column in WEATHER_FIELDS):
+        # One value per column, no flightmodel/pilot pair. float("nan") formats
+        # as "nan", so spell it as the plugin and relay do: "NaN".
+        values = ";".join(
+            "NaN" if math.isnan(row[column]) else f"{row[column]:.6f}" for column in WEATHER_FIELDS
+        )
+        packets.append(f"E;1;PilotDataSync;;;;;{WEATHER_EVENT};{values}\r\n")
     for event, column in RELAY_EVENTS:
         pilot = row.get(column, 0.0)
         flightmodel = pilot

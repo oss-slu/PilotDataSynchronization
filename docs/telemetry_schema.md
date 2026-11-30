@@ -40,6 +40,39 @@ error), not the aircraft's raw physical state — see note 2 in
 `key_datarefs.md`. `yaw` and `g_force` are exceptions: both come from
 `sim/flightmodel/*` DataRefs rather than a pilot-side instrument.
 
+### Weather columns (#292)
+
+Every row also records the **Weather** X-Plane simulated at the time, after
+the columns above. These are X-Plane 11 DataRefs (the lab runs X-Plane 11;
+X-Plane 12 deprecated all of them and changed several units). Each column's
+name carries its unit, and the plugin sends every value in the DataRef's own
+unit with no conversion, so a unit mistake like the pre-#196 one can't creep
+in on the way.
+
+| Field | Type | Units | Source (DataRef) | Notes |
+|---|---|---|---|---|
+| `wind_speed_ms` | float | metres/second | `sim/weather/wind_speed_kt` | **Not knots**, despite the DataRef's name: X-Plane's DataRefs.txt says "this dataref is in meters/second - the dataref NAME has a bug". The effective wind at the aircraft |
+| `wind_direction_degt` | float | degrees true | `sim/weather/wind_direction_degt` | Direction the wind blows from, at the aircraft. True, unlike `heading` (magnetic); `yaw` is true heading, so crosswind can be computed against it |
+| `visibility_m` | float | metres | `sim/weather/visibility_reported_m` | The reported visibility, as the weather window shows it |
+| `temperature_c` | float | °C | `sim/weather/temperature_ambient_c` | Outside air at the aircraft's altitude |
+| `sealevel_pressure_inhg` | float | inHg | `sim/weather/barometer_sealevel_inhg` | Sea-level pressure (the altimeter setting), not the pressure at the aircraft, which mostly tracks altitude |
+| `cloud_coverage_0`..`_2` | float | 0–4 | `sim/weather/cloud_coverage[0]`..`[2]` | One per cloud layer: 0 clear, 1 few, 2 scattered, 3 broken, 4 overcast |
+| `cloud_base_m_0`..`_2` | float | metres MSL | `sim/weather/cloud_base_msl_m[0]`..`[2]` | Base of each cloud layer. X-Plane's docs don't say which index is the lowest layer, so layers are recorded as X-Plane numbers them |
+| `rain_ratio` | float | 0–1 | `sim/weather/rain_percent` | Share of rain falling. "percent" in the name, but the value is a ratio |
+
+Names and units are from X-Plane 11.55's DataRefs.txt and have **not yet been
+checked against a running X-Plane 11** on the lab PC. Do that before relying
+on them, by comparing a few values with X-Plane's weather settings.
+
+**A missing value is an empty cell, never 0.** For weather, 0 is a real
+value (calm wind, 0 °C, clear sky), so the plugin sends `NaN` for a DataRef
+X-Plane did not find (unlike the flight values, see #185), logs the missing
+name to Log.txt, and the logger writes the cell blank. Rows from a plugin
+older than #292, which sends no weather at all, are logged with every weather
+cell blank. CSVs logged before #292, including everything committed under
+`inference/data/`, have no weather columns; `merge_flights` merges such a
+Flight with the newer ones by leaving its weather cells blank.
+
 ### The paired wire payload (#184)
 
 The plugin sends 16 values per sample, not 8: both halves of every value,
@@ -67,6 +100,21 @@ indicated, so the gap between them grows with altitude.
 
 `yaw` and `g_force` have no pilot-side DataRef, so both halves carry the
 flightmodel value and are always equal.
+
+**Weather follows at positions 16–27 (#292)**, so a sample is 28 values. The
+12 weather values, in the order of the Weather columns table above, have no
+flightmodel/pilot pair. The relay sends them as one iMotions entry of their
+own, `WeatherSync`, carrying all 12 values, and sends it *before* the eight
+paired entries, so a listener knows a new sample has begun. `iMotions.xml`
+declares `WeatherSync` whatever the toggles are. Positions 0–15 are unchanged,
+and the relay still accepts 16 values (no weather entry is sent).
+
+**Release the plugin and relay together.** A relay older than #292 given 28
+values pairs the first 16 correctly and silently drops the weather: nothing
+breaks, but no weather reaches iMotions or the CSV. Regenerate `iMotions.xml`
+from the new relay too, or iMotions will not accept the `WeatherSync` entry.
+The logger also refuses to append to a session CSV logged before #292, since
+its header has no weather columns; move the old file aside.
 
 **Older plugins send 8 values.** The relay still accepts 8 (and 4) and fills
 the flightmodel half with a copy of the pilot value, because it has nothing
@@ -148,6 +196,7 @@ ingestion path differ depending on the answer.
 | `pitch` | float | deg | plugin | exists (extra) |
 | `yaw` | float | deg | plugin | exists (extra); true heading, see §1 |
 | `g_force` | float | G | plugin | exists (extra) |
+| `wind_speed_ms` … `rain_ratio` | float | per column, see §1 Weather columns | plugin, X-Plane 11 weather | exists (#292); blank when missing |
 
 **`pilot_id` / `flight_id` capture point:** these are captured at the logger,
 not in the plugin or relay. baton's `send` takes a `CxxVector<f32>`, and the

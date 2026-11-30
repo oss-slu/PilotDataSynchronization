@@ -1,6 +1,10 @@
 """
 Rebuild one CSV of every Flight's Samples from the per-Flight files (#290).
 
+A Flight logged before Weather was recorded (#292) has the same header with the
+weather columns left off the end. It is merged with a blank cell per weather
+column on each row, and the merged header is the one with weather.
+
 Capture mode writes each Flight to ``data/flights/<flight_id>.csv``. This
 stacks them under one header into ``data/all_flights.csv``, one file of every
 Flight for the clustering. Nothing reads it by default yet: pass its path to
@@ -22,6 +26,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from pilot_inference.capture.data_logger import WEATHER_FIELDS
 from pilot_inference.paths import DATA_DIR
 
 FLIGHTS_DIR = DATA_DIR / "flights"
@@ -46,31 +51,62 @@ def _read_lines(path: Path) -> list[str]:
         return [line for line in file.read().split(NEWLINE) if line.strip()]
 
 
+WEATHER_TAIL = "," + ",".join(WEATHER_FIELDS)
+
+
+def _has_weather(header: str) -> bool:
+    return header.endswith(WEATHER_TAIL)
+
+
+def _without_weather(header: str) -> str:
+    """``header`` with the weather columns taken off the end, if it has them."""
+    return header[: -len(WEATHER_TAIL)] if _has_weather(header) else header
+
+
 def merge_flights(flights_dir: Path = FLIGHTS_DIR, output: Path = ALL_FLIGHTS_CSV) -> int:
     """Write every ``*.csv`` in ``flights_dir`` to ``output`` under one header.
 
     Returns the number of Samples written. Values are copied as written, not
-    parsed. Raises ValueError, leaving ``output`` as it was, when there are no
-    Flights or a Flight's columns differ from the others'.
+    parsed. A Flight whose header is the weather header without the weather
+    columns (logged before #292) gets one empty cell per weather column on each
+    row, and the merged header is the one with weather, whichever Flight comes
+    first. With no weather in any Flight the header is left as it is. Raises
+    ValueError, leaving ``output`` as it was, when there are no Flights or a
+    Flight's columns differ from the others' in any other way.
     """
     files = _flight_files(flights_dir)
     if not files:
         raise ValueError(f"No Flights: no *.csv files in {flights_dir}")
 
-    header = None
-    rows: list[str] = []
+    flights: list[tuple[Path, list[str]]] = []
     for path in files:
         lines = _read_lines(path)
         if not lines:
             raise ValueError(f"{path.name} is empty: it has no header line")
-        if header is None:
-            header = lines[0]
-        elif lines[0] != header:
+        flights.append((path, lines))
+
+    # Flights agree when their headers match once the weather columns are set
+    # aside. The merged header is one that has them, if any Flight does.
+    first_path, first_lines = flights[0]
+    base = _without_weather(first_lines[0])
+    header = first_lines[0]
+    for path, lines in flights:
+        if _without_weather(lines[0]) != base:
             raise ValueError(
-                f"{path.name} has different columns from {files[0].name}: "
-                f"{lines[0]!r} instead of {header!r}"
+                f"{path.name} has different columns from {first_path.name}: "
+                f"{lines[0]!r} instead of {first_lines[0]!r}"
             )
-        rows.extend(lines[1:])
+        if _has_weather(lines[0]):
+            header = lines[0]
+
+    rows: list[str] = []
+    for _, lines in flights:
+        if _has_weather(header) and not _has_weather(lines[0]):
+            # Logged before weather: a blank cell per weather column, as the
+            # logger writes for a plugin that sends none.
+            rows.extend(line + "," * len(WEATHER_FIELDS) for line in lines[1:])
+        else:
+            rows.extend(lines[1:])
 
     # Everything is valid. Write beside the output, then swap it in, so a
     # failure never leaves a half-written or missing merge.

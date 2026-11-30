@@ -23,11 +23,11 @@ from pathlib import Path
 import pandas as pd
 
 from pilot_inference.angles import angular_diff
-from pilot_inference.capture.data_logger import CSV_FIELDS, TELEMETRY_FIELDS
+from pilot_inference.capture.data_logger import CSV_FIELDS, TELEMETRY_FIELDS, WEATHER_FIELDS
 from pilot_inference.performance.features import METRICS, TARGET_COLUMN, compute_features
 
-# The telemetry the capture logger writes, plus the target in force for each
-# sample, so a saved flight goes straight into compute_features.
+# The columns the capture logger writes (identity, telemetry, weather), plus the
+# target in force for each sample, so a saved flight goes straight into compute_features.
 LIVE_CSV_FIELDS = CSV_FIELDS + [TARGET_COLUMN[metric] for metric in METRICS]
 
 BRIEF_COLUMNS = ["instruction", *METRICS]
@@ -224,8 +224,10 @@ class LiveFlight:
         """
         Record one sample that arrived at `at`, and return it as a LIVE_CSV_FIELDS row.
 
-        values has one entry per TELEMETRY_FIELDS column. Targets in the row
-        are NaN where nothing is being scored.
+        values has one entry per TELEMETRY_FIELDS column, and may have the
+        WEATHER_FIELDS columns too; weather not sent, as by an older plugin, is
+        NaN in the row, which the live CSV writes as a blank cell. Targets in
+        the row are NaN where nothing is being scored.
         """
         targets = self.targets_at(at)
         row = {
@@ -233,6 +235,7 @@ class LiveFlight:
             "pilot_id": self.pilot_id,
             "flight_id": self.flight_id,
             **{name: values[name] for name in TELEMETRY_FIELDS},
+            **{name: values.get(name, math.nan) for name in WEATHER_FIELDS},
             **{TARGET_COLUMN[metric]: targets[metric] for metric in METRICS},
         }
         scored = [metric for metric in METRICS if not math.isnan(targets[metric])]
