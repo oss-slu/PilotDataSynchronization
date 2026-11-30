@@ -103,7 +103,7 @@ On Windows and Linux the plugin also writes to X-Plane's `Log.txt` (in the X-Pla
 - Every sample it sends, from the flight loop or the window's `Send Packet` button, adds a `[PDS PLUGIN] Send ->` line.
 - If the window does not appear, search for `[PDS PLUGIN] Window placed at` and compare it with the `[PDS PLUGIN] Monitor ... (global)` lines after it, which use the same coordinates. X-Plane lists only the monitors it runs full-screen on there, so in windowed mode there are none. The `(OS)` lines list every monitor, in the operating system's own pixels.
 
-baton retries the relay connection about 20 times across roughly 90 seconds, then gives up permanently. If the relay was not running during that window, disable and re-enable the plugin in X-Plane. Starting the relay afterwards will not recover the connection on its own.
+baton keeps looking for the relay for as long as the plugin is enabled, retrying every 5 seconds once it has backed off from 0.5 seconds, so the relay can be started before or after X-Plane. It also starts looking again if the connection to the relay is lost or the handshake fails. Disabling the plugin while it is still looking returns at once. Note that a relay that was already connected to a plugin does not yet accept a reconnecting plugin (#255), so after the plugin has gone, use `Disconnect IPC`, then `Connect IPC`.
 
 ## 2. Relay
 
