@@ -85,6 +85,11 @@ Without it the rows are written as "unknown". `--flight-id` is optional, but pas
 session: without it each relay connection gets its own generated id, so a reconnect mid-flight
 splits one flight into two. The logger writes `data/session_flight_data.csv`.
 
+Type `q` and Enter to stop the logger, whether or not the relay is connected. It ends the relay
+connection and closes the file; every complete sample is already on disk, since each row is
+written as it arrives. Ctrl+C works too. Started with no console, as the relay window starts it,
+the logger keeps logging until it is stopped from outside.
+
 Point the relay at this listener with `Connect TCP`, or, when iMotions is recording the same
 flight, with `Connect mirror` so both receive the stream (see the root README). A mirror reader
 must keep reading: if it stops while it does slow work it loses copies, and then the mirror
@@ -172,6 +177,13 @@ where we are the instructor:
    or restates at the same value, are scored throughout, so altitude lost in a turn counts.
    Type `q` and Enter to stop. The sidecar ends the relay connection, writes every sample it
    already received, then closes its files.
+4. If the sidecar stops mid-flight, start it again with the same `--flight-id`, brief and
+   `--settle`. It finds that flight's instructions in `data/live_flight_data_instructions.csv`,
+   restores the targets of the last one at the time it was given (so a settle window still
+   running carries on), says which instruction it resumed after, and shows the next. The
+   console's scored time starts again from zero, but the CSV keeps one `flight_id`, so
+   `compute_features` afterwards scores the whole flight. A brief whose instructions or targets
+   differ from the logged ones is refused.
 
 The sidecar is used on Windows, the lab machine's OS. It also stops cleanly on Linux and macOS,
 where closing a listening socket alone does not wake a waiting `accept()`, so stopping before a

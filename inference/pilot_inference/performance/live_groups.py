@@ -12,6 +12,8 @@ Usage (from inference/, after uv sync):
     uv run python -m pilot_inference.performance.live_groups --brief briefs/example_level_holds.csv --pilot-id pilot-07
 
 Press Enter as each instruction is spoken, and type q then Enter to stop.
+Started again with the same --flight-id, it carries on that flight's brief from
+the last instruction logged for it.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ from pilot_inference.capture.data_logger import (
     new_flight_id,
     parse_packet,
 )
+from pilot_inference.console import commands
 from pilot_inference.paths import DATA_DIR
 from pilot_inference.performance.clustering import (
     FEATURE_COLUMNS,
@@ -321,6 +324,59 @@ def instructions_path(csv_path: Path) -> Path:
     return csv_path.with_name(f"{csv_path.stem}_instructions.csv")
 
 
+def resume(flight: LiveFlight, path: Path) -> None:
+    """
+    Give `flight` again the instructions already logged for it in `path`, at
+    the times they were given, so a restarted sidecar carries on with the
+    targets in force and any settle window still running.
+
+    Exits if they are not the start of `flight`'s brief, since a restart with
+    another brief would score the flight against the wrong targets.
+    """
+    if not path.exists():
+        return
+    with path.open(newline="", encoding="utf-8") as handle:
+        logged = [row for row in csv.DictReader(handle) if row["flight_id"] == flight.flight_id]
+    remedy = "Pass the brief that flight was flown with, or a new --flight-id."
+    for row in logged:
+        number = flight.given + 1
+        if number > len(flight.brief):
+            raise SystemExit(
+                f"{path} has {len(logged)} instructions for flight {flight.flight_id}, but this "
+                f"brief has only {len(flight.brief)}. {remedy}"
+            )
+        expected = flight.brief[number - 1].text
+        if row["number"] != str(number) or row["instruction"] != expected:
+            raise SystemExit(
+                f"{path} has instruction {row['number']} of flight {flight.flight_id} as "
+                f"{row['instruction']!r}, but instruction {number} of this brief is {expected!r}. "
+                f"{remedy}"
+            )
+        flight.instruct(datetime.fromisoformat(row["timestamp"]))
+        # Same words, different numbers: the brief was edited since the flight began.
+        for metric, target in flight.current_targets.items():
+            logged_target = float(row[TARGET_COLUMN[metric]])
+            if not math.isclose(target, logged_target, abs_tol=1e-6):
+                raise SystemExit(
+                    f"{path} has instruction {number} of flight {flight.flight_id} leaving "
+                    f"{metric} at {logged_target:g}, but this brief leaves it at {target:g}. "
+                    f"{remedy}"
+                )
+
+
+def print_settling(settling: dict[str, float]) -> None:
+    # Group by whole seconds left, since an earlier window may still be running.
+    left = {metric: math.ceil(seconds) for metric, seconds in settling.items()}
+    for seconds in sorted(set(left.values()), reverse=True):
+        names = ", ".join(m for m, value in left.items() if value == seconds)
+        print(f"  {names} scored again in {seconds}s")
+
+
+def print_next(flight: LiveFlight) -> None:
+    if flight.given < len(flight.brief):
+        print(f"  next: {flight.brief[flight.given].text}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
@@ -361,14 +417,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> None:
     args = build_parser().parse_args(argv)
     brief = load_brief(args.brief)
-    # Before the cohort fit and the CSVs, so a taken port fails at once and leaves nothing behind.
-    server = listen(args.host, args.port)
     flight = LiveFlight(
         brief,
         args.pilot_id,
         args.flight_id or new_flight_id(),
         settle=timedelta(seconds=args.settle),
     )
+    # A generated flight id is new, so only a named one can have been started before.
+    if args.flight_id:
+        resume(flight, instructions_path(args.csv))
+    # Before the cohort fit and the CSVs, so a taken port or the wrong brief
+    # fails at once and leaves nothing behind.
+    server = listen(args.host, args.port)
 
     print(f"Fitting {args.k} groups on {args.cohort_pilots} synthetic pilots (seed {args.seed})...")
     reference, agreement = reference_cohort(args.cohort_pilots, args.k, args.seed)
@@ -405,12 +465,16 @@ def main(argv=None) -> None:
         print("Pass --pilot-id to label these rows, or they cannot be grouped per pilot.")
     print(f"Brief: {len(brief)} instruction(s).")
     print("Press Enter as you give each one, q then Enter to stop.")
-    print(f"  next: {brief[0].text}")
+    if flight.current is not None:
+        print(
+            f"Resuming flight {flight.flight_id} after instruction "
+            f"{flight.given}/{len(brief)}: {flight.current.text}"
+        )
+        print_settling(flight.settling(now()))
+    print_next(flight)
 
     try:
-        while True:
-            if input().strip().lower() == "q":
-                break
+        for _ in commands():
             at = now()
             with lock:
                 instruction = flight.instruct(at)
@@ -424,13 +488,8 @@ def main(argv=None) -> None:
             print(f"Instruction {flight.given}/{len(brief)} given: {instruction.text}")
             if not settling:
                 print("  no target changed, so nothing settles")
-            # Group by whole seconds left, since an earlier window may still be running.
-            left = {metric: math.ceil(seconds) for metric, seconds in settling.items()}
-            for seconds in sorted(set(left.values()), reverse=True):
-                names = ", ".join(m for m, value in left.items() if value == seconds)
-                print(f"  {names} scored again in {seconds}s")
-            if flight.given < len(brief):
-                print(f"  next: {brief[flight.given].text}")
+            print_settling(settling)
+            print_next(flight)
     except (EOFError, KeyboardInterrupt):
         pass
     finally:
