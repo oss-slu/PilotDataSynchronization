@@ -58,6 +58,7 @@ inference/data/session_flight_data.csv
 # Written by the relay's start menu and Capture mode (#290, #291): one CSV and
 # log per Flight, the merge of them, and the pilots' metadata
 inference/data/flights/
+inference/data/live_flights/
 inference/data/all_flights.csv
 inference/data/merge_flights.log
 inference/data/pilots.csv

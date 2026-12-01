@@ -190,8 +190,15 @@ where we are the instructor:
    `compute_features` afterwards scores the whole flight. A brief whose instructions or targets
    differ from the logged ones is refused.
 
+The relay window runs this sidecar itself in Live groups mode (see the root README), writing
+`data/live_flights/<flight id>.csv` per Flight; the steps above are for running it by hand.
+
 With `--json`, stdout carries one JSON event per line and nothing else, for the relay that
-runs the sidecar; the console text is unchanged without it. The events are written by
+runs the sidecar; the console text is unchanged without it. Besides the Brief's progress, the
+events carry what the relay window draws: the reference cohort's pilots on a 2D map (`cohort`,
+a PCA of the same scaled deviation features the groups are fitted on), the live pilot's place
+on it (`status`, once every factor has something scored), and the Targets in force
+(`instruction`, `resumed`). The events are written by
 `pilot_inference/events.py`, and both sides are tested against `docs/listener_events.jsonl`, so
 change that file when an event changes (see `docs/adr/0005`).
 

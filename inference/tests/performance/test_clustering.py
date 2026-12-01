@@ -273,3 +273,58 @@ def test_assigning_a_pilot_with_nan_features_is_refused():
     gap = pilots.head(1).assign(pilot_id="live", altitude_std=np.nan)
     with pytest.raises(ValueError, match="live"):
         reference.assign(gap)
+
+
+# --- The group map (#293) ---------------------------------------------------
+#
+# The relay window draws the reference cohort in 2D, coloured by group, with
+# the live pilot as a moving dot. The relay embeds no ML (docs/adr/0004), so
+# the positions come from here.
+
+
+def test_the_map_places_every_cohort_pilot_with_their_group():
+    reference = fit_reference(synthetic_cohort(), k=3)
+    cohort = reference.map()
+    assert list(cohort.columns) == ["pilot_id", "group", "x", "y"]
+    pd.testing.assert_frame_equal(cohort[["pilot_id", "group"]], reference.assignments)
+    assert np.isfinite(cohort[["x", "y"]].to_numpy()).all()
+
+
+def test_a_pilot_flying_like_a_member_is_drawn_where_that_member_is():
+    pilots = synthetic_cohort()
+    reference = fit_reference(pilots, k=3)
+    twin = pilots[pilots["pilot_id"] == "P15"].assign(pilot_id="live")
+    drawn = reference.position(twin)
+    member = reference.map().set_index("pilot_id").loc["P15"]
+    assert list(drawn.columns) == ["pilot_id", "x", "y"]
+    assert drawn["pilot_id"].iloc[0] == "live"
+    assert drawn["x"].iloc[0] == pytest.approx(member["x"])
+    assert drawn["y"].iloc[0] == pytest.approx(member["y"])
+
+
+def test_the_map_keeps_each_group_nearer_its_own_middle_than_any_other():
+    reference = fit_reference(synthetic_cohort(), k=3)
+    cohort = reference.map()
+    middles = cohort.groupby("group")[["x", "y"]].mean()
+    for group, members in cohort.groupby("group"):
+        points = members[["x", "y"]].to_numpy()
+        spread = {
+            other: np.linalg.norm(points - middle.to_numpy(), axis=1).mean()
+            for other, middle in middles.iterrows()
+        }
+        assert min(spread, key=spread.get) == group, spread
+
+
+def test_the_same_cohort_draws_the_same_map():
+    pilots = synthetic_cohort()
+    first = fit_reference(pilots, k=3).map()
+    second = fit_reference(pilots, k=3).map()
+    pd.testing.assert_frame_equal(first, second)
+
+
+def test_drawing_a_pilot_with_nan_features_is_refused():
+    pilots = synthetic_cohort()
+    reference = fit_reference(pilots, k=3)
+    gap = pilots.head(1).assign(pilot_id="live", altitude_std=np.nan)
+    with pytest.raises(ValueError, match="live"):
+        reference.position(gap)

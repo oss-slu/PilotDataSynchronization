@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
 from sklearn.metrics import adjusted_rand_score, silhouette_score
 from sklearn.preprocessing import StandardScaler
 
@@ -161,13 +162,16 @@ class CohortGroups:
     (docs/adr/0004).
 
     assignments and centres are what fit() returns for the same cohort, k and
-    seed.
+    seed. pca is a 2D projection of the same scaled features, for drawing the
+    cohort and a live pilot on a map; it plays no part in the groups.
     """
 
     scaler: StandardScaler
     kmeans: KMeans
+    pca: PCA
     assignments: pd.DataFrame
     centres: pd.DataFrame
+    _cohort_xy: np.ndarray
 
     def assign(self, pilots: pd.DataFrame) -> pd.DataFrame:
         """
@@ -177,9 +181,30 @@ class CohortGroups:
         so a group means the same thing for them as for the cohort. They do
         not move the groups. Raises on NaN features, like fit().
         """
-        features = clustering_features(pilots)
-        scaled = self.scaler.transform(_logged(features))
+        features, scaled = self._scaled_like_cohort(pilots)
         return pd.DataFrame({"pilot_id": features.index, "group": self.kmeans.predict(scaled)})
+
+    def map(self) -> pd.DataFrame:
+        """The cohort's pilots as pilot_id, group, x and y, in assignments order."""
+        return self.assignments.assign(
+            x=self._cohort_xy[:, 0], y=self._cohort_xy[:, 1]
+        )
+
+    def position(self, pilots: pd.DataFrame) -> pd.DataFrame:
+        """
+        Where each pilot falls on the map, as pilot_id, x and y.
+
+        Scaled and projected with the cohort's fit, never refitted, so a pilot
+        flying like a cohort member lands on that member. Raises on NaN
+        features, like assign().
+        """
+        features, scaled = self._scaled_like_cohort(pilots)
+        xy = self.pca.transform(scaled)
+        return pd.DataFrame({"pilot_id": features.index, "x": xy[:, 0], "y": xy[:, 1]})
+
+    def _scaled_like_cohort(self, pilots: pd.DataFrame):
+        features = clustering_features(pilots)
+        return features, self.scaler.transform(_logged(features))
 
 
 def fit_reference(pilots: pd.DataFrame, k: int, seed: int = 0) -> CohortGroups:
@@ -196,10 +221,12 @@ def fit_reference(pilots: pd.DataFrame, k: int, seed: int = 0) -> CohortGroups:
         )
     logged = _logged(features)
     scaler = StandardScaler().fit(logged)
-    kmeans = _kmeans(k, seed).fit(scaler.transform(logged))
+    scaled = scaler.transform(logged)
+    kmeans = _kmeans(k, seed).fit(scaled)
+    pca = PCA(n_components=2).fit(scaled)
     labels = kmeans.labels_
     assignments = pd.DataFrame({"pilot_id": features.index, "group": labels})
-    return CohortGroups(scaler, kmeans, assignments, _centres(features, labels))
+    return CohortGroups(scaler, kmeans, pca, assignments, _centres(features, labels), pca.transform(scaled))
 
 
 def truth_agreement(assignments: pd.DataFrame, truth: pd.DataFrame) -> float:

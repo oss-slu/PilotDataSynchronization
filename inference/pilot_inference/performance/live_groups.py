@@ -277,6 +277,8 @@ def status_payload(
     no sample counts yet, and `scoring` once there are features. `group` stays
     None until enough time is scored and every feature exists; `provisional`
     says so. A feature not yet computed is NaN here and null once encoded.
+    `position` is where the pilot falls on the group map once every feature
+    exists, even while the group is still provisional, else None.
     """
     if flight.current is None:
         return {"state": "waiting", "given": 0, "total": len(flight.brief)}
@@ -292,6 +294,7 @@ def status_payload(
         "provisional": True,
         "group": None,
         "features": {},
+        "position": None,
     }
     with warnings.catch_warnings():
         # A metric with nothing scored yet warns; the payload already says so.
@@ -307,7 +310,11 @@ def status_payload(
         }
         for metric in METRICS
     }
-    if flight.scored_seconds >= min_scored and not pilots[FEATURE_COLUMNS].isna().to_numpy().any():
+    if pilots[FEATURE_COLUMNS].isna().to_numpy().any():
+        return payload
+    drawn = reference.position(pilots)
+    payload["position"] = {"x": float(drawn["x"].iloc[0]), "y": float(drawn["y"].iloc[0])}
+    if flight.scored_seconds >= min_scored:
         payload["provisional"] = False
         payload["group"] = int(reference.assign(pilots)["group"].iloc[0])
     return payload
@@ -372,7 +379,7 @@ class ConsoleReporter:
         if not resuming:
             self._next(next_text)
 
-    def resumed(self, *, flight_id, given, total, text, settling, next_text):
+    def resumed(self, *, flight_id, given, total, text, settling, next_text, targets):
         print(f"Resuming flight {flight_id} after instruction {given}/{total}: {text}")
         self._settling(settling)
         self._next(next_text)
@@ -388,7 +395,7 @@ class ConsoleReporter:
     def status(self, payload, at):
         print(f"[{at.astimezone():%H:%M:%S}] {format_status(payload)}")
 
-    def instruction(self, *, given, total, text, settling, next_text):
+    def instruction(self, *, given, total, text, settling, next_text, targets):
         print(f"Instruction {given}/{total} given: {text}")
         if not settling:
             print("  no target changed, so nothing settles")
@@ -426,7 +433,21 @@ class JsonReporter:
         emit("fitting", k=k, cohort_pilots=pilots, seed=seed)
 
     def cohort(self, *, reference, agreement):
-        emit("cohort", agreement=agreement, description=describe_groups(reference))
+        emit(
+            "cohort",
+            agreement=agreement,
+            description=describe_groups(reference),
+            # Plain ints and floats, so the relay's window can draw the group map.
+            pilots=[
+                {
+                    "pilot_id": str(row.pilot_id),
+                    "group": int(row.group),
+                    "x": float(row.x),
+                    "y": float(row.y),
+                }
+                for row in reference.map().itertuples(index=False)
+            ],
+        )
 
     def started(
         self, *, host, port, pilot_id, flight_id, csv, instructions_csv, brief, next_text,
@@ -445,7 +466,7 @@ class JsonReporter:
             unnamed_pilot=unnamed,
         )
 
-    def resumed(self, *, flight_id, given, total, text, settling, next_text):
+    def resumed(self, *, flight_id, given, total, text, settling, next_text, targets):
         # The flight id is already in `started`.
         emit(
             "resumed",
@@ -454,6 +475,7 @@ class JsonReporter:
             text=text,
             next=next_text,
             settling=_whole_seconds(settling),
+            targets=targets,
         )
 
     def relay(self, state, *, address="", message=""):
@@ -465,7 +487,7 @@ class JsonReporter:
     def status(self, payload, at):
         emit("status", at=at.astimezone().isoformat(), **payload)
 
-    def instruction(self, *, given, total, text, settling, next_text):
+    def instruction(self, *, given, total, text, settling, next_text, targets):
         emit(
             "instruction",
             given=given,
@@ -473,6 +495,7 @@ class JsonReporter:
             text=text,
             next=next_text,
             settling=_whole_seconds(settling),
+            targets=targets,
         )
 
     def exhausted(self):
@@ -677,6 +700,7 @@ def main(argv=None) -> None:
             text=flight.current.text,
             settling=flight.settling(now()),
             next_text=next_instruction(flight),
+            targets=dict(flight.current_targets),
         )
 
     try:
@@ -687,6 +711,7 @@ def main(argv=None) -> None:
                 if instruction is not None:
                     row = instruction_row(flight, instruction, at)
                     settling = flight.settling(at)
+                    targets = dict(flight.current_targets)
             if instruction is None:
                 reporter.exhausted()
                 continue
@@ -697,6 +722,7 @@ def main(argv=None) -> None:
                 text=instruction.text,
                 settling=settling,
                 next_text=next_instruction(flight),
+                targets=targets,
             )
     except (EOFError, KeyboardInterrupt):
         pass

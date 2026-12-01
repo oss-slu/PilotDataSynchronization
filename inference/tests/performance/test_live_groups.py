@@ -405,6 +405,7 @@ def test_the_status_names_every_factor_settling_before_anything_is_scored(refere
     assert sorted(payload["settling"]) == sorted(METRICS)
     assert payload["settling_all"] is True
     assert payload["group"] is None
+    assert payload["position"] is None
 
 
 def test_the_status_names_only_the_factors_still_settling(reference):
@@ -434,6 +435,12 @@ def test_the_status_gives_a_group_only_after_enough_scored_time(reference):
     assert 15 < early["scored_seconds"] < 25
     assert set(early["features"]) == set(METRICS)
     assert set(early["features"]["altitude"]) == {"std", "abs_bias"}
+    # Every factor has something scored, so the pilot is on the map before a group is named.
+    drawn = reference.position(flight.pilot_features())
+    assert early["position"] == {
+        "x": pytest.approx(drawn["x"].iloc[0]),
+        "y": pytest.approx(drawn["y"].iloc[0]),
+    }
 
     for i, values in enumerate(rows[400:], start=400):
         flight.add_sample(values, at(i * 0.05))
@@ -464,6 +471,7 @@ def test_a_factor_with_nothing_scored_is_null_and_keeps_the_group_provisional(re
     assert payload["features"]["heading"] == {"std": None, "abs_bias": None}
     assert payload["provisional"] is True
     assert payload["group"] is None
+    assert payload["position"] is None
 
 
 # --- --json: what the relay reads (docs/adr/0005) ---------------------------
@@ -525,6 +533,13 @@ def test_the_cohort_events_say_how_the_groups_were_fitted(tmp_path, monkeypatch,
     cohort = only(parsed, "cohort")
     assert 0 <= cohort["agreement"] <= 1
     assert "group 0" in cohort["description"]
+    # The group map: every synthetic pilot of the reference cohort, with its group.
+    reference, _ = reference_cohort(n_pilots=15, k=3, seed=0)
+    expected = reference.map()
+    assert [p["pilot_id"] for p in cohort["pilots"]] == expected["pilot_id"].tolist()
+    assert [p["group"] for p in cohort["pilots"]] == expected["group"].tolist()
+    assert [p["x"] for p in cohort["pilots"]] == pytest.approx(expected["x"].tolist())
+    assert [p["y"] for p in cohort["pilots"]] == pytest.approx(expected["y"].tolist())
 
 
 def test_an_instruction_event_says_what_was_given_and_what_is_next(tmp_path, monkeypatch, capsys):
@@ -538,6 +553,9 @@ def test_an_instruction_event_says_what_was_given_and_what_is_next(tmp_path, mon
     assert given["next"] == "climb 4000"
     # The first instruction sets every target, so every factor settles for the default 30 s.
     assert given["settling"] == {metric: 30 for metric in METRICS}
+    assert given["targets"] == {
+        "altitude": 3000.0, "heading": 270.0, "vertical_speed": 0.0, "airspeed": 100.0
+    }
 
 
 def test_a_resumed_flight_says_where_it_carries_on(tmp_path, monkeypatch, capsys):
@@ -554,8 +572,14 @@ def test_a_resumed_flight_says_where_it_carries_on(tmp_path, monkeypatch, capsys
     # The climb's settle window, 30 s from 10 s ago, is still running.
     assert set(resumed["settling"]) == {"altitude"}
     assert resumed["settling"]["altitude"] in (19, 20)
+    # The Targets in force: the climb's altitude, the rest carried over from the hold.
+    assert resumed["targets"] == {
+        "altitude": 4000.0, "heading": 270.0, "vertical_speed": 0.0, "airspeed": 100.0
+    }
     given = only(parsed, "instruction")
     assert (given["given"], given["text"], given["next"]) == (3, "turn 360", "descend 3000")
+    assert given["targets"]["heading"] == 360.0
+    assert given["targets"]["altitude"] == 4000.0
 
 
 def test_running_out_of_brief_is_reported_and_is_not_an_error(tmp_path, monkeypatch, capsys):
