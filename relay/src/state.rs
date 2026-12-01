@@ -57,10 +57,10 @@ const MIRROR_WRITE_TIMEOUT: StdDuration = StdDuration::from_millis(100);
 
 /// How many packets may wait for the mirror's writer thread.
 ///
-/// The stream is 8 packets per sample at 20 Hz, so 160 a second. This holds
-/// about a second and a half, enough to ride out a clustering refit without
-/// losing anything. Past that the oldest behaviour is to drop new packets
-/// rather than make iMotions wait.
+/// The stream is 9 packets per sample at 20 Hz (the Weather entry and eight
+/// flight entries), so 180 a second. This holds about 1.4 seconds, enough to
+/// ride out a clustering refit without losing anything. Past that the oldest
+/// behaviour is to drop new packets rather than make iMotions wait.
 const MIRROR_QUEUE_CAPACITY: usize = 256;
 
 /// How much the kernel may hold on the mirror socket on our behalf.
@@ -68,13 +68,13 @@ const MIRROR_QUEUE_CAPACITY: usize = 256;
 /// `MIRROR_QUEUE_CAPACITY` bounds only the queue in front of the writer
 /// thread. Behind it the socket's own send buffer is a second queue, and the
 /// Linux default is about 2.5 MB. Measured on loopback, that and the reader's
-/// buffer together swallow some 37,000 packets -- close to four minutes of
+/// buffer together swallow some 37,000 packets -- over three minutes of
 /// stream -- before a write blocks, so a mirror that stopped reading minutes
 /// ago still takes writes, `MIRROR_WRITE_TIMEOUT` never fires, nothing is
 /// reported, and the bound in front of the writer is decoration.
 ///
-/// Asking for 32 KiB brings that down to about 3,200 packets, or twenty
-/// seconds. Linux doubles the request, so the buffer is really 64 KiB; what
+/// Asking for 32 KiB brings that down to about 3,200 packets, or under
+/// twenty seconds. Linux doubles the request, so the buffer is really 64 KiB; what
 /// matters is that it is tens of kilobytes rather than megabytes. It costs no
 /// throughput: 50,000 packets to a reader that keeps up take the same 45 ms
 /// either way.
@@ -216,11 +216,28 @@ const IMOTIONS_EVENTS: [&str; 8] = [
     "GForceSync",
 ];
 
+/// The iMotions entry that carries a Sample's Weather values.
+///
+/// Weather has no flightmodel/pilot pair, so it is one entry of its own with
+/// `WEATHER_FIELD_COUNT` values. It goes first, so a listener knows a new
+/// Sample has begun before the flight values arrive. The values' order is a wire
+/// contract with the plugin's `xplane_plugin/include/weather.h`, the CSV columns
+/// in `inference/pilot_inference/capture/data_logger.py` and the iMotions
+/// fields in `update.rs` (`WEATHER_XML_FIELDS`).
+pub(crate) const WEATHER_EVENT: &str = "WeatherSync";
+
+/// How many Weather values follow the paired flight values in a sample.
+pub(crate) const WEATHER_FIELD_COUNT: usize = 12;
+
 /// The iMotions packets one baton sample turns into, in send order.
 ///
 /// Pulled out of the TCP thread so the mapping can be tested without a socket,
 /// and so both destinations are written the same bytes from one list rather
 /// than each building its own.
+///
+/// A 28-field sample is the 16 paired flight values followed by
+/// `WEATHER_FIELD_COUNT` weather values. It yields 9 packets: the
+/// `WEATHER_EVENT` entry first, then the same 8 the 16-field shape produces.
 ///
 /// Every iMotions entry carries two values, `FlightModel*` then `Pilot*`. A
 /// 16-field sample has both, paired. The 4- and 8-field shapes are what older
@@ -231,10 +248,21 @@ fn packets_for_fields(fields: &[String]) -> Vec<String> {
     // field counts that predate the paired payload.
     let pair = |value: &String| vec![value.clone(), value.clone()];
 
+    // Weather first, then the flight values exactly as the 16-field shape.
+    let paired_len = IMOTIONS_EVENTS.len() * 2;
+    if fields.len() == paired_len + WEATHER_FIELD_COUNT {
+        let mut packets = vec![build_imotions_packet(
+            WEATHER_EVENT,
+            &fields[paired_len..],
+        )];
+        packets.extend(packets_for_fields(&fields[..paired_len]));
+        return packets;
+    }
+
     // The paired payload: both halves of every value, flightmodel first, in
     // iMotions event order. Spelled out rather than left to the generic branch
     // at the end so a test pins the order and the halves cannot quietly swap.
-    if fields.len() == IMOTIONS_EVENTS.len() * 2 {
+    if fields.len() == paired_len {
         return IMOTIONS_EVENTS
             .iter()
             .enumerate()
@@ -505,7 +533,7 @@ fn mirror_send(
         }
         Err(_) => {
             active.dropped += 1;
-            // One line per episode. At 160 packets a second, reporting each
+            // One line per episode. At 180 packets a second, reporting each
             // drop would push everything else out of the capped event log.
             if !active.lagging {
                 active.lagging = true;
@@ -1145,6 +1173,110 @@ mod tests {
                 "the 8-field shape has no flightmodel half to send: {packet:?}"
             );
         }
+    }
+
+    /// A 28-field sample (#292): the 16 paired values, then 12 weather values
+    /// in the plugin's weather.h order.
+    fn twenty_eight_fields() -> Vec<String> {
+        fields(&[
+            "1000", "1001", // altitude: flightmodel, pilot
+            "120", "121", // airspeed
+            "500", "501", // vertical velocity
+            "90", "91", // heading
+            "2", "3", // roll
+            "4", "5", // pitch
+            "91", "91", // yaw
+            "1.0", "1.1", // g force
+            "5.5",    // wind speed, m/s
+            "270",    // wind direction, degrees true
+            "16000",  // visibility, m
+            "14.5",   // temperature, C
+            "29.92",  // sea-level pressure, inHg
+            "0", "2", "4", // cloud coverage, layers 0..2
+            "900", "1500", "3000", // cloud base, m MSL, layers 0..2
+            "0.25",   // rain ratio
+        ])
+    }
+
+    // #292: weather has no flightmodel/pilot pair, so it is one entry of its
+    // own carrying all 12 values. It goes first, so a listener knows a new
+    // Sample has begun before the flight values arrive.
+    #[test]
+    fn twenty_eight_fields_send_weather_first_then_the_eight_pairs() {
+        let packets = packets_for_fields(&twenty_eight_fields());
+
+        assert_eq!(packets.len(), 9);
+        assert_eq!(
+            packets[0],
+            "E;1;PilotDataSync;;;;;WeatherSync;5.5;270;16000;14.5;29.92;0;2;4;900;1500;3000;0.25\r\n"
+        );
+        let names: Vec<&str> = packets[1..]
+            .iter()
+            .map(|p| p.split(';').nth(7).expect("no sample name"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "AltitudeSync",
+                "AirspeedSync",
+                "VerticalVelocitySync",
+                "HeadingSync",
+                "RollSync",
+                "PitchSync",
+                "YawSync",
+                "GForceSync",
+            ]
+        );
+    }
+
+    // Adding weather must not move the paired values: positions 0..15 are what
+    // they were in the 16-field shape.
+    #[test]
+    fn twenty_eight_fields_pair_the_flight_values_as_sixteen_do() {
+        let packets = packets_for_fields(&twenty_eight_fields());
+        let sixteen = packets_for_fields(&twenty_eight_fields()[..16]);
+
+        assert_eq!(&packets[1..], &sixteen[..]);
+    }
+
+    // The plugin sends NaN for a weather dataref X-Plane did not find, because
+    // 0 is real weather (#185). It must reach the listeners as NaN, not be
+    // dropped or turned into 0, and the other values must not shift.
+    #[test]
+    fn a_missing_weather_value_is_passed_on_as_nan_in_its_place() {
+        let mut sample = twenty_eight_fields();
+        sample[16 + 3] = "NaN".to_string(); // temperature
+
+        let packets = packets_for_fields(&sample);
+
+        assert_eq!(
+            packets[0],
+            "E;1;PilotDataSync;;;;;WeatherSync;5.5;270;16000;NaN;29.92;0;2;4;900;1500;3000;0.25\r\n"
+        );
+    }
+
+    // What baton actually sends: a leading ';' and f32 Display formatting,
+    // where NaN prints as "NaN". normalize_baton_payload must keep it.
+    #[test]
+    fn a_baton_payload_with_nan_weather_keeps_all_twenty_eight_fields() {
+        let raw = ";1000;1001;120;121;500;501;90;91;2;3;4;5;91;91;1;1.1;\
+                   5.5;270;16000;NaN;29.92;0;2;4;900;1500;3000;0.25\n";
+
+        let fields = normalize_baton_payload(raw);
+
+        assert_eq!(fields.len(), 28);
+        assert_eq!(fields[19], "NaN");
+    }
+
+    // An older plugin sends no weather; there is nothing to make up.
+    #[test]
+    fn sixteen_fields_send_no_weather_entry() {
+        let packets = packets_for_fields(&twenty_eight_fields()[..16]);
+
+        assert!(
+            packets.iter().all(|p| !p.contains("WeatherSync")),
+            "{packets:?}"
+        );
     }
 
     #[test]

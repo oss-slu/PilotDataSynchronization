@@ -1,6 +1,7 @@
 """Tests for the telemetry logger's CSV output, including pilot and flight ids."""
 
 import csv
+import math
 import socket
 import subprocess
 import sys
@@ -48,7 +49,7 @@ def test_parse_packet_rejects_an_entry_missing_the_pilot_half():
 
 def test_csv_fields_start_with_identity_columns():
     assert data_logger.CSV_FIELDS[:3] == ["timestamp", "pilot_id", "flight_id"]
-    assert data_logger.CSV_FIELDS[3:] == data_logger.TELEMETRY_FIELDS
+    assert data_logger.CSV_FIELDS[3:] == [*data_logger.TELEMETRY_FIELDS, *data_logger.WEATHER_FIELDS]
 
 
 def test_sample_is_complete_ignores_identity_columns():
@@ -312,3 +313,129 @@ def test_with_no_console_the_logger_keeps_logging(tmp_path):
     finally:
         logger.process.kill()
         logger.process.wait(timeout=5)
+
+
+# --- Weather with every Sample (#292) ---------------------------------------
+
+# One WeatherSync entry's 12 values, in the plugin's order (weather.h): wind
+# speed m/s, wind direction deg true, visibility m, temperature C, sea-level
+# pressure inHg, cloud coverage layers 0..2, cloud base m MSL layers 0..2, rain.
+# Layer 0's coverage is 0 (clear): a real value, not a missing one.
+WEATHER = [5.5, 270.0, 16000.0, 14.5, 29.92, 0.0, 2.0, 4.0, 900.0, 1500.0, 3000.0, 0.25]
+
+
+def weather_packet(values) -> str:
+    return "E;1;PilotDataSync;;;;;WeatherSync;" + ";".join(str(v) for v in values) + "\r\n"
+
+
+def flight_packets() -> list[str]:
+    return [packet(event, value) for event, value in EVENT_ORDER]
+
+
+def logged_rows(tmp_path, lines: list[str]) -> list[dict]:
+    """What the logger writes for one relay connection that sends `lines` then closes."""
+    csv_path = tmp_path / "telemetry.csv"
+    data_logger.ensure_csv(csv_path)
+    ours, relay = socket.socketpair()
+    with relay:
+        relay.sendall("".join(lines).encode("ascii"))
+    data_logger.handle_connection(ours, csv_path, "p1", "f1")
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def test_weather_columns_carry_their_units_in_the_plugins_order():
+    assert data_logger.WEATHER_FIELDS == [
+        "wind_speed_ms",
+        "wind_direction_degt",
+        "visibility_m",
+        "temperature_c",
+        "sealevel_pressure_inhg",
+        "cloud_coverage_0",
+        "cloud_coverage_1",
+        "cloud_coverage_2",
+        "cloud_base_m_0",
+        "cloud_base_m_1",
+        "cloud_base_m_2",
+        "rain_ratio",
+    ]
+
+
+def test_parse_packet_reads_all_twelve_weather_values():
+    assert data_logger.parse_packet(weather_packet(WEATHER)) == ("WeatherSync", tuple(WEATHER))
+
+
+def test_parse_packet_reads_a_missing_weather_value_as_nan():
+    """The plugin sends NaN for a weather dataref X-Plane did not find; Rust prints it "NaN"."""
+    values = list(WEATHER)
+    values[3] = "NaN"
+
+    event, parsed = data_logger.parse_packet(weather_packet(values))
+
+    assert event == "WeatherSync"
+    assert math.isnan(parsed[3])
+    assert [v for i, v in enumerate(parsed) if i != 3] == [v for i, v in enumerate(WEATHER) if i != 3]
+
+
+@pytest.mark.parametrize("count", [11, 13])
+def test_parse_packet_rejects_a_weather_entry_with_the_wrong_count(count):
+    """Values out of step with the columns would land in the wrong ones, so the entry is dropped."""
+    values = (WEATHER * 2)[:count]
+    assert data_logger.parse_packet(weather_packet(values)) is None
+
+
+def test_weather_sent_with_a_sample_is_logged_with_it(tmp_path):
+    rows = logged_rows(tmp_path, [weather_packet(WEATHER), *flight_packets()])
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["altitude"] == "1200.000000"
+    assert row["g_force"] == "1.030000"
+    assert row["wind_speed_ms"] == "5.500000"
+    assert row["wind_direction_degt"] == "270.000000"
+    assert row["sealevel_pressure_inhg"] == "29.920000"
+    assert row["cloud_base_m_2"] == "3000.000000"
+    assert row["rain_ratio"] == "0.250000"
+    # Clear sky is a value of 0, written as one.
+    assert row["cloud_coverage_0"] == "0.000000"
+
+
+def test_a_plugin_that_sends_no_weather_still_logs_rows_with_weather_blank(tmp_path):
+    """An older plugin sends only the flight values. Its rows must still be written."""
+    rows = logged_rows(tmp_path, [*flight_packets(), *flight_packets()])
+
+    assert len(rows) == 2
+    for row in rows:
+        assert row["altitude"] == "1200.000000"
+        assert all(row[column] == "" for column in data_logger.WEATHER_FIELDS), row
+
+
+def test_a_missing_weather_value_is_a_blank_cell_not_zero_or_nan(tmp_path):
+    """0 is real weather, and "nan" is not a value; a missing value is an empty cell."""
+    values = list(WEATHER)
+    values[3] = "NaN"  # temperature
+
+    rows = logged_rows(tmp_path, [weather_packet(values), *flight_packets()])
+
+    assert rows[0]["temperature_c"] == ""
+    assert rows[0]["visibility_m"] == "16000.000000"
+
+
+def test_weather_does_not_carry_over_to_a_sample_sent_without_it(tmp_path):
+    rows = logged_rows(tmp_path, [weather_packet(WEATHER), *flight_packets(), *flight_packets()])
+
+    assert len(rows) == 2
+    assert rows[0]["wind_speed_ms"] == "5.500000"
+    assert all(rows[1][column] == "" for column in data_logger.WEATHER_FIELDS), rows[1]
+
+
+def test_a_sample_cut_short_is_dropped_and_the_next_keeps_its_own_weather(tmp_path):
+    """A WeatherSync starts a new Sample, so a half-sent one never lends its values."""
+    first = list(WEATHER)
+    second = [9.0, *WEATHER[1:]]
+    cut_short = [weather_packet(first), *flight_packets()[:3]]
+
+    rows = logged_rows(tmp_path, [*cut_short, weather_packet(second), *flight_packets()])
+
+    assert len(rows) == 1
+    assert rows[0]["wind_speed_ms"] == "9.000000"

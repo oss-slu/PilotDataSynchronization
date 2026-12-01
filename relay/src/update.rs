@@ -7,7 +7,8 @@ use chrono::Local;
 
 use crate::{
     message::FromTcpThreadMessage, message::FromIpcThreadMessage, message::ToTcpThreadMessage,
-    state::build_test_packet, state::IMOTIONS_ADDR_HINT, Message, State,
+    state::build_test_packet, state::IMOTIONS_ADDR_HINT, state::WEATHER_EVENT,
+    state::WEATHER_FIELD_COUNT, Message, State,
 };
 
 pub(crate) fn connect_tcp_with_validation_and_save(state: &mut State, address: String) {
@@ -260,33 +261,28 @@ pub(crate) fn update(state: &mut State, message: Message) -> Task<Message> {
     }
 }
 
-fn create_xml_file(state: &mut State) -> Task<Message> {
-    let mut downloads_path = match dirs::download_dir() {
-        Some(p) => p,
-        None => {
-            let msg = "Could not determine Downloads directory".to_string();
-            state.error_message = Some(msg.clone());
-            state.log_event(msg);
-            return Task::none();
-        }
-    };
-    downloads_path.push("iMotions.xml");
+/// The weather values' iMotions fields as (Id, Min, Max), in the order the
+/// relay sends them. The order is a wire contract with the plugin's
+/// `xplane_plugin/include/weather.h` (`DATAREFS`) and the CSV columns in
+/// `inference/pilot_inference/capture/data_logger.py` (`WEATHER_FIELDS`).
+const WEATHER_XML_FIELDS: [(&str, &str, &str); WEATHER_FIELD_COUNT] = [
+    ("WindSpeed", "0", "100"),           // m/s
+    ("WindDirection", "0", "360"),       // degrees true
+    ("Visibility", "0", "200000"),       // m
+    ("Temperature", "-60", "60"),        // deg C
+    ("SeaLevelPressure", "25", "33"),    // inHg
+    ("CloudCoverage0", "0", "4"),
+    ("CloudCoverage1", "0", "4"),
+    ("CloudCoverage2", "0", "4"),
+    ("CloudBase0", "0", "20000"),        // m MSL
+    ("CloudBase1", "0", "20000"),
+    ("CloudBase2", "0", "20000"),
+    ("Rain", "0", "1"),                  // ratio
+];
 
-    // Validate toggles - check if all dataref toggles are false
-    if !state.altitude_toggle
-        && !state.airspeed_toggle
-        && !state.vertical_airspeed_toggle
-        && !state.heading_toggle
-        && !state.roll_toggle
-        && !state.pitch_toggle
-        && !state.yaw_toggle
-        && !state.gforce_toggle
-    {
-        state.error_message = Some("Please select at least one dataref toggle".into());
-        return Task::none();
-    }
-    state.error_message = None;
-
+/// The iMotions event-source XML for the current toggles, plus the Weather
+/// sample, which is always included.
+pub(crate) fn imotions_xml(state: &State) -> String {
     let mut contents = String::from("<EventSource Version=\"1\" Id=\"PilotDataSync\" Name=\"Positional Flight Data\">\n");
     if state.altitude_toggle {
         contents.push_str("\t<Sample Id=\"AltitudeSync\" Name=\"Altitude Synchronization\">\n");
@@ -342,7 +338,50 @@ fn create_xml_file(state: &mut State) -> Task<Message> {
         contents.push_str("\t</Sample>\n");
     }
 
+    // Weather has no toggle and no flightmodel/pilot pair: one Sample, always
+    // declared, with its fields in the order the relay sends the values.
+    contents.push_str(&format!(
+        "\t<Sample Id=\"{WEATHER_EVENT}\" Name=\"Weather\">\n"
+    ));
+    for (id, min, max) in WEATHER_XML_FIELDS {
+        contents.push_str(&format!(
+            "\t\t<Field Id=\"{id}\" Range=\"Variable\" Min=\"{min}\" Max=\"{max}\" />\n"
+        ));
+    }
+    contents.push_str("\t</Sample>\n");
+
     contents.push_str("</EventSource>");
+    contents
+}
+
+fn create_xml_file(state: &mut State) -> Task<Message> {
+    let mut downloads_path = match dirs::download_dir() {
+        Some(p) => p,
+        None => {
+            let msg = "Could not determine Downloads directory".to_string();
+            state.error_message = Some(msg.clone());
+            state.log_event(msg);
+            return Task::none();
+        }
+    };
+    downloads_path.push("iMotions.xml");
+
+    // Validate toggles - check if all dataref toggles are false
+    if !state.altitude_toggle
+        && !state.airspeed_toggle
+        && !state.vertical_airspeed_toggle
+        && !state.heading_toggle
+        && !state.roll_toggle
+        && !state.pitch_toggle
+        && !state.yaw_toggle
+        && !state.gforce_toggle
+    {
+        state.error_message = Some("Please select at least one dataref toggle".into());
+        return Task::none();
+    }
+    state.error_message = None;
+
+    let contents = imotions_xml(state);
 
     match File::create(&downloads_path) {
         Ok(mut file) => {
@@ -381,6 +420,85 @@ mod tests {
             sleep(StdDuration::from_millis(10));
         }
         false
+    }
+
+    /// The Field Ids of one <Sample> in an iMotions.xml, in order.
+    fn sample_field_ids(xml: &str, sample_id: &str) -> Option<Vec<String>> {
+        let start = xml.find(&format!("<Sample Id=\"{sample_id}\""))?;
+        let end = start + xml[start..].find("</Sample>")?;
+        Some(
+            xml[start..end]
+                .match_indices("<Field Id=\"")
+                .map(|(at, open)| {
+                    let rest = &xml[start + at + open.len()..];
+                    rest[..rest.find('"').expect("unterminated Id")].to_string()
+                })
+                .collect(),
+        )
+    }
+
+    // #292: iMotions only accepts entries whose sample is declared in
+    // iMotions.xml, so the WeatherSync entry needs a sample with one field per
+    // value, in the order the relay sends them.
+    #[test]
+    fn imotions_xml_declares_the_weather_sample_in_send_order() {
+        let xml = imotions_xml(&State::default());
+
+        assert_eq!(
+            sample_field_ids(&xml, "WeatherSync").expect("no WeatherSync sample"),
+            [
+                "WindSpeed",
+                "WindDirection",
+                "Visibility",
+                "Temperature",
+                "SeaLevelPressure",
+                "CloudCoverage0",
+                "CloudCoverage1",
+                "CloudCoverage2",
+                "CloudBase0",
+                "CloudBase1",
+                "CloudBase2",
+                "Rain",
+            ]
+        );
+    }
+
+    // Weather has no toggle: the relay sends it whenever the plugin does, so
+    // the sample is declared whatever the flight toggles are.
+    #[test]
+    fn imotions_xml_declares_weather_with_only_one_flight_toggle_on() {
+        let mut state = State::default();
+        state.airspeed_toggle = false;
+        state.vertical_airspeed_toggle = false;
+        state.heading_toggle = false;
+        state.roll_toggle = false;
+        state.pitch_toggle = false;
+        state.yaw_toggle = false;
+        state.gforce_toggle = false;
+
+        let xml = imotions_xml(&state);
+
+        assert!(sample_field_ids(&xml, "WeatherSync").is_some(), "{xml}");
+        assert!(sample_field_ids(&xml, "AirspeedSync").is_none(), "{xml}");
+    }
+
+    // The flight samples are unchanged by adding weather.
+    #[test]
+    fn imotions_xml_keeps_the_flight_samples_and_closes_the_event_source() {
+        let xml = imotions_xml(&State::default());
+
+        assert!(xml.starts_with(
+            "<EventSource Version=\"1\" Id=\"PilotDataSync\" Name=\"Positional Flight Data\">\n"
+        ));
+        assert!(xml.ends_with("</EventSource>"));
+        assert_eq!(
+            sample_field_ids(&xml, "AltitudeSync").expect("no AltitudeSync sample"),
+            ["FlightModelAltitude", "PilotAltitude"]
+        );
+        assert_eq!(
+            sample_field_ids(&xml, "GForceSync").expect("no GForceSync sample"),
+            ["FlightModelGForce", "PilotGForce"]
+        );
     }
 
     #[test]

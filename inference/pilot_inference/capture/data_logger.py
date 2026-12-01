@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import socket
 import threading
@@ -40,10 +41,34 @@ TELEMETRY_FIELDS = [
     "g_force",
 ]
 
+# X-Plane's own weather, sent once per Sample in one WeatherSync entry of 12
+# values (see GLOSSARY.md, "Weather"). The units are in the names and in
+# docs/telemetry_schema.md. The order is a wire contract with
+# xplane_plugin/include/weather.h (DATAREFS) and relay/src/update.rs
+# (WEATHER_XML_FIELDS). 0 is a real value (calm wind, clear sky), and a value
+# X-Plane could not read arrives as NaN, so a missing one is told apart from 0.
+WEATHER_EVENT = "WeatherSync"
+WEATHER_FIELDS = [
+    "wind_speed_ms",
+    "wind_direction_degt",
+    "visibility_m",
+    "temperature_c",
+    "sealevel_pressure_inhg",
+    "cloud_coverage_0",
+    "cloud_coverage_1",
+    "cloud_coverage_2",
+    "cloud_base_m_0",
+    "cloud_base_m_1",
+    "cloud_base_m_2",
+    "rain_ratio",
+]
+
 # pilot_id and flight_id identify who flew and which flight, so samples can be
 # grouped per pilot and joined to pilot metadata. Both are constant for a
 # flight, so they are recorded here rather than sent through the 20 Hz stream.
-CSV_FIELDS = ["timestamp", "pilot_id", "flight_id", *TELEMETRY_FIELDS]
+# The weather columns come last, and are blank for a plugin that sends none
+# (one older than #292).
+CSV_FIELDS = ["timestamp", "pilot_id", "flight_id", *TELEMETRY_FIELDS, *WEATHER_FIELDS]
 
 DEFAULT_PILOT_ID = "unknown"
 
@@ -69,17 +94,28 @@ class SampleBuffer:
     def reset(self) -> None:
         self.values.clear()
 
-    def update(self, event_name: str, value: float) -> None:
+    def update(self, event_name: str, value: float | tuple[float, ...]) -> None:
+        if event_name == WEATHER_EVENT:
+            # The plugin sends weather first, so it is what tells us a new
+            # Sample begins. Anything held is a Sample cut short.
+            self.reset()
+            self.values.update(zip(WEATHER_FIELDS, value))
+            return
+
         column = EVENT_TO_COLUMN.get(event_name)
         if column is None:
             return
 
-        if event_name == "AltitudeSync" and self.values:
+        # AltitudeSync begins a new Sample only for a plugin that sends no
+        # weather, or after a Sample cut short. When weather has just arrived
+        # it must not wipe it, so only flight values count as "already begun".
+        if event_name == "AltitudeSync" and any(f in self.values for f in TELEMETRY_FIELDS):
             self.reset()
 
         self.values[column] = value
 
     def is_complete(self) -> bool:
+        # Weather is optional: an older plugin sends none.
         return all(field in self.values for field in TELEMETRY_FIELDS)
 
     def to_row(self, pilot_id: str, flight_id: str) -> dict[str, str]:
@@ -90,6 +126,11 @@ class SampleBuffer:
         }
         for field in TELEMETRY_FIELDS:
             row[field] = f"{self.values[field]:.6f}"
+        for field in WEATHER_FIELDS:
+            # Blank, never "nan" or "0", for weather that was not sent or not
+            # readable: 0 is a real value.
+            value = self.values.get(field)
+            row[field] = "" if value is None or math.isnan(value) else f"{value:.6f}"
         return row
 
 
@@ -117,12 +158,29 @@ def ensure_csv(csv_path: Path, fields: list[str] = CSV_FIELDS) -> None:
         os.fsync(handle.fileno())
 
 
-def parse_packet(line: str) -> tuple[str, float] | None:
+def parse_packet(line: str) -> tuple[str, float | tuple[float, ...]] | None:
+    """
+    One relay entry as (event name, value), or None for anything else.
+
+    A flight entry gives its pilot reading as a float. A WeatherSync entry
+    gives its 12 values as a tuple, in WEATHER_FIELDS order, with NaN for a
+    value X-Plane could not read. A WeatherSync with any other count of
+    values, or one that does not parse, is dropped: values out of step with
+    the columns would land in the wrong ones.
+    """
     parts = line.strip().split(";")
     if len(parts) < 10 or parts[0] != "E" or parts[2] != "PilotDataSync":
         return None
 
     event_name = parts[7]
+    if event_name == WEATHER_EVENT:
+        raw = parts[8:]
+        if len(raw) != len(WEATHER_FIELDS):
+            return None
+        try:
+            return event_name, tuple(float(v) for v in raw)
+        except ValueError:
+            return None
     if event_name not in EVENT_TO_COLUMN:
         return None
 

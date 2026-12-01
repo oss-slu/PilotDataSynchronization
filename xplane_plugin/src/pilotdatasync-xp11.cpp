@@ -2,16 +2,20 @@
 // "Hello, World" plugin code found here:
 // https://developer.x-plane.com/code-sample/hello-world-sdk-3/
 
+#include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <ctime>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "subprojects/baton/lib.rs.h"
+#include "weather.h"
 
 using std::string;
 using std::vector;
@@ -77,6 +81,10 @@ static XPLMDataRef pitchPilotRef;
 static XPLMDataRef gforceHorizontalRef;
 static XPLMDataRef gforceVerticalRef;
 
+// Weather datarefs, in weather::DATAREFS order. Any that X-Plane did not find
+// stay NULL and are sent as NaN (see read_sample()).
+static std::array<XPLMDataRef, weather::FIELD_COUNT> weatherRefs;
+
 // baton handle -- a "Box" is the name for a Rust pointer. This Box is handled
 // by the cxx crate interface and acts like a normal pointer.
 rust::cxxbridge1::Box<Baton> baton = new_baton_handle();
@@ -118,6 +126,9 @@ std::string get_current_timestamp() {
   return buf;
 }
 
+// Where the weather values start in a sample, after the 16 paired values.
+static const std::size_t WEATHER_START = 16;
+
 // Read one sample for the relay: both halves of every value, flightmodel
 // first, in the order the relay turns into iMotions entries:
 //  [Altitude, Airspeed, VerticalVelocity, Heading, Roll, Pitch, Yaw,
@@ -132,10 +143,21 @@ std::string get_current_timestamp() {
 // converted into the same units so the two are comparable. Yaw and G-Force
 // have no pilot-side DataRef, so both halves carry the flightmodel value
 // (vertical G) and stay equal by design.
+//
+// A sample is 28 values: those 16 paired values, then the 12 weather values in
+// weather::DATAREFS order. A weather dataref X-Plane did not find is sent as
+// NaN, not 0, because 0 is real weather (#185, #292).
 vector<float> read_sample() {
   float flightmodelYaw = XPLMGetDataf(yawFlightmodelRef);
   float flightmodelGVert = XPLMGetDataf(gforceVerticalRef);
-  return {
+  std::array<float, weather::FIELD_COUNT> weatherValues =
+      weather::read_all([](std::size_t i) -> std::optional<float> {
+        if (weatherRefs[i] == NULL) {
+          return std::nullopt;
+        }
+        return XPLMGetDataf(weatherRefs[i]);
+      });
+  vector<float> sample = {
       XPLMGetDataf(elevationFlightmodelRef) * msToFeetRate,
       XPLMGetDataf(elevationPilotRef),
       XPLMGetDataf(airspeedFlightmodelRef) * msToKnotsRate,
@@ -153,6 +175,8 @@ vector<float> read_sample() {
       flightmodelGVert,
       flightmodelGVert,
   };
+  sample.insert(sample.end(), weatherValues.begin(), weatherValues.end());
+  return sample;
 }
 
 // Send one sample to the relay and record it in Log.txt. Used by the flight
@@ -161,13 +185,24 @@ void send_sample() {
   vector<float> send_to_baton = read_sample();
 
   {
-    char dbg[320];
-    std::snprintf(dbg, sizeof(dbg),
-                  "[PDS PLUGIN] Send -> alt=%.3f/%.3f air=%.3f/%.3f "
-                  "vv=%.3f/%.3f hdg=%.3f/%.3f (flightmodel/pilot)\n",
-                  send_to_baton[0], send_to_baton[1], send_to_baton[2],
-                  send_to_baton[3], send_to_baton[4], send_to_baton[5],
-                  send_to_baton[6], send_to_baton[7]);
+    // The weather values start at WEATHER_START, after the paired values. This
+    // is the only per-sample line in Log.txt, so the weather is read from here.
+    char dbg[640];
+    std::snprintf(
+        dbg, sizeof(dbg),
+        "[PDS PLUGIN] Send -> alt=%.3f/%.3f air=%.3f/%.3f "
+        "vv=%.3f/%.3f hdg=%.3f/%.3f (flightmodel/pilot) "
+        "wx=wind %.2f m/s @ %.0f degT, vis %.0f m, temp %.1f C, "
+        "baro %.2f inHg, cloud cov %.0f/%.0f/%.0f base "
+        "%.0f/%.0f/%.0f m, rain %.2f\n",
+        send_to_baton[0], send_to_baton[1], send_to_baton[2], send_to_baton[3],
+        send_to_baton[4], send_to_baton[5], send_to_baton[6], send_to_baton[7],
+        send_to_baton[WEATHER_START + 0], send_to_baton[WEATHER_START + 1],
+        send_to_baton[WEATHER_START + 2], send_to_baton[WEATHER_START + 3],
+        send_to_baton[WEATHER_START + 4], send_to_baton[WEATHER_START + 5],
+        send_to_baton[WEATHER_START + 6], send_to_baton[WEATHER_START + 7],
+        send_to_baton[WEATHER_START + 8], send_to_baton[WEATHER_START + 9],
+        send_to_baton[WEATHER_START + 10], send_to_baton[WEATHER_START + 11]);
     XPLMDebugString(dbg);
   }
   baton->send(send_to_baton);
@@ -281,6 +316,19 @@ PLUGIN_API int XPluginStart(char *outName, char *outSig, char *outDesc) {
   // g-force components (horizontal/side and vertical/normal)
   gforceHorizontalRef = XPLMFindDataRef("sim/flightmodel/forces/g_side");
   gforceVerticalRef = XPLMFindDataRef("sim/flightmodel/forces/g_nrml");
+
+  // Weather datarefs. One that X-Plane doesn't have is left NULL and sent as
+  // NaN; say so in Log.txt so a lab sees it rather than a column of nothing.
+  for (std::size_t i = 0; i < weather::FIELD_COUNT; ++i) {
+    weatherRefs[i] = XPLMFindDataRef(weather::DATAREFS[i]);
+    if (weatherRefs[i] == NULL) {
+      char missing[200];
+      std::snprintf(missing, sizeof(missing),
+                    "[PDS PLUGIN] Weather dataref not found, sending NaN: %s\n",
+                    weather::DATAREFS[i]);
+      XPLMDebugString(missing);
+    }
+  }
 
   g_window = XPLMCreateWindowEx(&params);
 

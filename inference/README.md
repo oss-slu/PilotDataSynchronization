@@ -83,7 +83,12 @@ uv run python -m pilot_inference.performance.live_groups --brief briefs/example_
 `--pilot-id` labels every row so samples can be grouped per pilot and joined to pilot metadata.
 Without it the rows are written as "unknown". `--flight-id` is optional, but pass it for a real
 session: without it each relay connection gets its own generated id, so a reconnect mid-flight
-splits one flight into two. The logger writes `data/session_flight_data.csv`.
+splits one flight into two. The logger writes `data/session_flight_data.csv`. Each row also
+carries X-Plane's own weather (`wind_speed_ms` ... `rain_ratio`, the `WEATHER_FIELDS` in
+`data_logger.py`, units in `docs/telemetry_schema.md`), blank when the plugin sent none or could not
+read a value; 0 is a real value, never a stand-in for a missing one. A session file logged before
+#292 has no weather columns, so the logger refuses to append to it: move it aside first. The same
+goes for `live_groups`' `data/live_flight_data.csv`.
 
 Type `q` and Enter to stop the logger, whether or not the relay is connected. It ends the relay
 connection and closes the file; every complete sample is already on disk, since each row is
@@ -209,7 +214,9 @@ uv run python -m pilot_inference.capture.replay --input data/replay_pilots.csv -
 ```
 
 `replay` sends a telemetry CSV in the relay's packet format at 20 Hz (`--hz`), so either listener
-reads it like a live flight. It needs a single flight, so pick one with `--flight`.
+reads it like a live flight. It needs a single flight, so pick one with `--flight`. A row with
+the weather columns is sent with a `WeatherSync` entry first, a blank cell as missing; a CSV without
+them sends none, as an older plugin does.
 
 ## Tests
 

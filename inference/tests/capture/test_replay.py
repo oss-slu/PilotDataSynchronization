@@ -1,3 +1,5 @@
+import math
+
 import pandas as pd
 import pytest
 
@@ -72,3 +74,66 @@ def test_brief_is_refused_when_targets_change():
 def test_a_flight_cannot_be_picked_from_a_csv_without_flight_ids():
     with pytest.raises(ValueError, match="flight_id"):
         select_flight(pd.DataFrame({"altitude": [1.0, 2.0]}), "A")
+
+
+# --- Weather (#292) ------------------------------------------------------------
+
+
+WEATHER_ROW = {
+    "wind_speed_ms": 5.5,
+    "wind_direction_degt": 270.0,
+    "visibility_m": 16000.0,
+    "temperature_c": 14.5,
+    "sealevel_pressure_inhg": 29.92,
+    "cloud_coverage_0": 0.0,
+    "cloud_coverage_1": 2.0,
+    "cloud_coverage_2": 4.0,
+    "cloud_base_m_0": 900.0,
+    "cloud_base_m_1": 1500.0,
+    "cloud_base_m_2": 3000.0,
+    "rain_ratio": 0.25,
+}
+
+
+def test_a_row_with_weather_sends_it_first_as_the_relay_does():
+    packets = packets_for_row({**ROW, **WEATHER_ROW})
+
+    assert [packet.split(";")[7] for packet in packets] == [
+        "WeatherSync",
+        "AltitudeSync",
+        "AirspeedSync",
+        "VerticalVelocitySync",
+        "HeadingSync",
+        "RollSync",
+        "PitchSync",
+        "YawSync",
+        "GForceSync",
+    ]
+
+
+def test_replayed_weather_reads_back_into_its_columns():
+    sample = data_logger.SampleBuffer()
+    for packet in packets_for_row({**ROW, **WEATHER_ROW}):
+        sample.update(*data_logger.parse_packet(packet))
+
+    assert sample.is_complete()
+    assert {k: sample.values[k] for k in WEATHER_ROW} == WEATHER_ROW
+
+
+def test_a_blank_weather_cell_is_replayed_as_missing_not_zero():
+    """pandas reads a blank cell as NaN; it must arrive as NaN, as the plugin sends a missing value."""
+    row = {**ROW, **WEATHER_ROW, "temperature_c": float("nan")}
+
+    sample = data_logger.SampleBuffer()
+    for packet in packets_for_row(row):
+        sample.update(*data_logger.parse_packet(packet))
+
+    assert math.isnan(sample.values["temperature_c"])
+    assert sample.values["visibility_m"] == 16000.0
+
+
+def test_a_csv_without_weather_sends_none_like_an_older_plugin():
+    """Unlike missing telemetry, missing weather is not sent as 0: 0 is real weather."""
+    packets = packets_for_row(ROW)
+
+    assert all(packet.split(";")[7] != "WeatherSync" for packet in packets)
