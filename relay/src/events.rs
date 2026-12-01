@@ -8,9 +8,6 @@
 //! defaulted for the same reason, so a field added or dropped does not lose the
 //! line. A value not yet computed arrives as `null`.
 
-// Nothing calls this yet; the Live groups panel (#293) will.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
@@ -27,8 +24,31 @@ pub struct Feature {
     pub abs_bias: Option<f64>,
 }
 
-/// What `status_payload` in `live_groups.py` reports.
+/// A point on the group map: the first two principal components of the
+/// standardized deviation features, as `live_groups.py` projects them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MapPoint {
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+}
+
+/// One reference pilot on the group map.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct MapPilot {
+    #[serde(default)]
+    pub pilot_id: String,
+    #[serde(default)]
+    pub group: i64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+}
+
+/// What `status_payload` in `live_groups.py` reports.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct Status {
     #[serde(default)]
     pub state: String,
@@ -50,6 +70,9 @@ pub struct Status {
     pub group: Option<i64>,
     #[serde(default)]
     pub features: BTreeMap<String, Feature>,
+    /// Where the pilot is on the group map, once there is anything to place.
+    #[serde(default)]
+    pub position: Option<MapPoint>,
 }
 
 /// One event from the sidecar.
@@ -62,6 +85,8 @@ pub enum ListenerEvent {
     Cohort {
         agreement: f64,
         description: String,
+        /// The reference pilots on the group map.
+        pilots: Vec<MapPilot>,
     },
     Started {
         port: u16,
@@ -79,6 +104,8 @@ pub enum ListenerEvent {
         next: Option<String>,
         /// Whole seconds left in each factor's settle window.
         settling: BTreeMap<String, u32>,
+        /// The Targets now in force, by factor.
+        targets: BTreeMap<String, f64>,
     },
     Instruction {
         given: u32,
@@ -86,6 +113,7 @@ pub enum ListenerEvent {
         text: String,
         next: Option<String>,
         settling: BTreeMap<String, u32>,
+        targets: BTreeMap<String, f64>,
     },
     Relay {
         /// `connected`, `failed` or `disconnected`.
@@ -101,6 +129,11 @@ pub enum ListenerEvent {
     },
     Error {
         message: String,
+    },
+    /// Not from the sidecar: the reader of its stdout saw an event whose `v`
+    /// is not [`PROTOCOL_VERSION`]. Sent once, ahead of that event.
+    UnexpectedVersion {
+        version: u32,
     },
 }
 
@@ -118,6 +151,8 @@ struct Cohort {
     agreement: f64,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    pilots: Vec<MapPilot>,
 }
 
 #[derive(Deserialize)]
@@ -151,6 +186,8 @@ struct Given {
     next: Option<String>,
     #[serde(default)]
     settling: BTreeMap<String, u32>,
+    #[serde(default)]
+    targets: BTreeMap<String, f64>,
 }
 
 #[derive(Deserialize)]
@@ -204,6 +241,7 @@ pub fn parse_event(line: &str) -> Option<ListenerEvent> {
             ListenerEvent::Cohort {
                 agreement: e.agreement,
                 description: e.description,
+                pilots: e.pilots,
             }
         }
         "started" => {
@@ -226,6 +264,7 @@ pub fn parse_event(line: &str) -> Option<ListenerEvent> {
                 text: e.text,
                 next: e.next,
                 settling: e.settling,
+                targets: e.targets,
             }
         }
         "instruction" => {
@@ -236,6 +275,7 @@ pub fn parse_event(line: &str) -> Option<ListenerEvent> {
                 text: e.text,
                 next: e.next,
                 settling: e.settling,
+                targets: e.targets,
             }
         }
         "relay" => {
@@ -312,6 +352,7 @@ mod tests {
             Some(ListenerEvent::Cohort {
                 agreement,
                 description,
+                ..
             }) => {
                 assert!((agreement - 0.79).abs() < 1e-9);
                 assert!(description.contains("group 0"));
@@ -345,6 +386,7 @@ mod tests {
                 text,
                 next,
                 settling,
+                ..
             }) => {
                 assert_eq!((given, total), (2, 4));
                 assert_eq!(text, "climb 4000");
@@ -364,6 +406,7 @@ mod tests {
                 text,
                 next,
                 settling,
+                ..
             }) => {
                 assert_eq!((given, total), (4, 4));
                 assert_eq!(text, "descend 3000");
@@ -572,6 +615,62 @@ mod tests {
         );
         let status = status(r#"{"event":"status","v":1,"state":"scoring","min_scored":null}"#);
         assert_eq!(status.min_scored, 0.0);
+    }
+
+    // --- What the Live groups panel needs (#293) ---------------------------
+
+    #[test]
+    fn a_cohort_event_carries_the_group_map() {
+        let line = r#"{"event":"cohort","v":1,"agreement":0.8,"description":"",
+            "pilots":[{"pilot_id":"P01","group":0,"x":-1.5,"y":0.25},
+                      {"pilot_id":"P02","group":2,"x":2.0,"y":-0.5}]}"#;
+        match parse_event(line) {
+            Some(ListenerEvent::Cohort { pilots, .. }) => assert_eq!(
+                pilots,
+                vec![
+                    MapPilot {
+                        pilot_id: "P01".to_string(),
+                        group: 0,
+                        x: -1.5,
+                        y: 0.25
+                    },
+                    MapPilot {
+                        pilot_id: "P02".to_string(),
+                        group: 2,
+                        x: 2.0,
+                        y: -0.5
+                    },
+                ]
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_status_carries_where_the_pilot_is_on_the_map() {
+        let placed = status(r#"{"event":"status","v":1,"state":"scoring","position":{"x":0.5,"y":-1.25}}"#);
+        assert_eq!(placed.position, Some(MapPoint { x: 0.5, y: -1.25 }));
+        let unplaced = status(r#"{"event":"status","v":1,"state":"scoring","position":null}"#);
+        assert_eq!(unplaced.position, None);
+    }
+
+    #[test]
+    fn an_instruction_and_a_resume_carry_the_targets_in_force() {
+        let line = r#"{"event":"instruction","v":1,"given":1,"total":4,"text":"hold",
+            "targets":{"altitude":3000.0,"heading":270.0,"vertical_speed":0.0,"airspeed":100.0}}"#;
+        match parse_event(line) {
+            Some(ListenerEvent::Instruction { targets, .. }) => {
+                assert_eq!(targets.len(), 4);
+                assert_eq!(targets["heading"], 270.0);
+                assert_eq!(targets["vertical_speed"], 0.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse_event(RESUMED) {
+            // RESUMED was written before targets existed: a missing field is empty.
+            Some(ListenerEvent::Resumed { targets, .. }) => assert!(targets.is_empty()),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
