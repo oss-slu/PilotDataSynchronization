@@ -10,6 +10,7 @@ from pilot_inference.performance.live import (
     MAX_SAMPLE_GAP_SECONDS,
     Instruction,
     LiveFlight,
+    ProposedInstruction,
     load_brief,
 )
 
@@ -267,3 +268,213 @@ def test_a_sample_without_weather_saves_it_as_missing():
     row = flight.add_sample(sample(), at(0))
 
     assert all(math.isnan(row[column]) for column in WEATHER_FIELDS), row
+
+
+# --- Callouts (#294) ----------------------------------------------------------
+#
+# A Callout becomes a Proposed Instruction, checked against the Brief's next
+# Instruction, and the Instructor confirms or dismisses it. Confirmed, it is
+# given at the moment the Callout was spoken. Terms: GLOSSARY.md.
+
+
+def briefed(settle: float = 10.0) -> tuple[list[Instruction], LiveFlight]:
+    brief = [
+        Instruction("Fly heading 270, maintain 3000, 100 knots", dict(HOLD)),
+        Instruction("Climb and maintain 4000, reduce speed to 90", {"altitude": 4000.0, "airspeed": 90.0}),
+        Instruction("Turn right heading 360", {"heading": 360.0}),
+    ]
+    return brief, LiveFlight(brief, "p1", "f1", settle=timedelta(seconds=settle))
+
+
+def test_a_callout_matching_the_next_instruction_proposes_it():
+    brief, flight = briefed()
+    flight.instruct(at(0))
+
+    proposal = flight.propose("climb and maintain four thousand", at(20))
+
+    assert isinstance(proposal, ProposedInstruction)
+    assert proposal.callout == "climb and maintain four thousand"
+    assert proposal.at == at(20)
+    assert proposal.named == {"altitude": 4000.0}
+    assert proposal.matches is True
+    assert proposal.instruction == brief[1]
+    assert proposal.can_confirm is True
+    assert flight.pending == proposal
+    assert flight.given == 1, "proposing gives nothing"
+
+
+def test_a_matching_callout_takes_the_targets_it_does_not_name_from_the_brief_step():
+    _, flight = briefed()
+    flight.instruct(at(0))
+    flight.propose("climb and maintain four thousand", at(20))
+
+    flight.confirm()
+
+    # The Brief step also slows to 90 knots, which the Callout did not say.
+    assert flight.current_targets == dict(HOLD, altitude=4000.0, airspeed=90.0)
+    assert flight.current_callout == "climb and maintain four thousand"
+    assert flight.current_off_brief is False
+
+
+def test_a_heading_matches_round_the_compass():
+    brief = [Instruction("hold", dict(HOLD)), Instruction("north", {"heading": 0.0})]
+    flight = LiveFlight(brief, "p1", "f1")
+    flight.instruct(at(0))
+
+    assert flight.propose("turn right heading three six zero", at(20)).matches is True
+
+
+def test_a_confirmed_callout_is_given_when_it_was_spoken_not_when_confirmed():
+    _, flight = briefed(settle=10.0)
+    flight.instruct(at(0))
+    flight.propose("climb and maintain four thousand", at(20))
+
+    given = flight.confirm()
+
+    assert given is not None and given.text == "Climb and maintain 4000, reduce speed to 90"
+    assert flight.given == 2
+    # Before the Callout: the old altitude. From it: settling, for 10 s from the words.
+    assert flight.targets_at(at(19))["altitude"] == 3000.0
+    assert math.isnan(flight.targets_at(at(21))["altitude"])
+    assert flight.targets_at(at(31))["altitude"] == 4000.0
+    assert flight.settling(at(25)) == {"altitude": 5.0, "airspeed": 5.0}
+
+
+def test_a_callout_that_does_not_match_proposes_an_off_brief_instruction():
+    _, flight = briefed()
+    flight.instruct(at(0))
+
+    proposal = flight.propose("turn left heading two five zero", at(20))
+
+    assert proposal.matches is False
+    assert proposal.named == {"heading": 250.0}
+    assert proposal.instruction == Instruction("turn left heading two five zero", {"heading": 250.0})
+    assert proposal.can_confirm is True
+
+
+def test_an_off_brief_instruction_takes_the_next_steps_place_and_carries_over():
+    brief, flight = briefed(settle=10.0)
+    flight.instruct(at(0))
+    flight.propose("turn left heading two five zero", at(20))
+
+    flight.confirm()
+
+    # Unnamed Targets carry over from the Instruction before, not from the skipped climb.
+    assert flight.current_targets == dict(HOLD, heading=250.0)
+    assert flight.current_off_brief is True
+    assert flight.current_callout == "turn left heading two five zero"
+    assert flight.settling(at(25)) == {"heading": 5.0}
+    assert flight.given == 2
+    # The climb was used up: the Brief moves on to the turn.
+    assert flight.instruct(at(60)) == brief[2]
+
+
+def test_the_first_instruction_cannot_be_off_brief():
+    _, flight = briefed()
+
+    proposal = flight.propose("turn left heading two five zero", at(0))
+
+    assert proposal.matches is False
+    assert proposal.can_confirm is False
+    assert flight.confirm() is None
+    assert flight.given == 0
+
+
+def test_a_first_callout_matching_the_brief_sets_every_target_from_it():
+    brief, flight = briefed()
+
+    proposal = flight.propose("fly heading two seven zero, maintain three thousand", at(0))
+    assert proposal.matches is True
+
+    flight.confirm()
+    assert flight.current == brief[0]
+    assert flight.current_targets == HOLD
+
+
+def test_a_new_callout_replaces_the_one_waiting():
+    _, flight = briefed()
+    flight.instruct(at(0))
+    flight.propose("turn left heading two five zero", at(20))
+
+    newer = flight.propose("climb and maintain four thousand", at(25))
+    assert flight.pending == newer
+
+    flight.confirm()
+    assert flight.current_off_brief is False
+    assert flight.current_targets["altitude"] == 4000.0
+    assert flight.current_targets["heading"] == 270.0
+
+
+def test_dismissing_changes_nothing():
+    _, flight = briefed()
+    flight.instruct(at(0))
+    flight.propose("climb and maintain four thousand", at(20))
+
+    flight.dismiss()
+
+    assert flight.pending is None
+    assert flight.confirm() is None
+    assert flight.given == 1
+    assert flight.current_targets == HOLD
+
+
+def test_a_callout_naming_no_target_proposes_nothing():
+    _, flight = briefed()
+    flight.instruct(at(0))
+
+    assert flight.propose("roger", at(20)) is None
+    assert flight.pending is None
+
+
+def test_once_the_brief_is_used_up_a_callout_is_off_brief():
+    _, flight = briefed()
+    for seconds in (0, 20, 40):
+        flight.instruct(at(seconds))
+
+    proposal = flight.propose("turn right heading zero niner zero", at(60))
+
+    assert proposal.matches is False
+    assert proposal.can_confirm is True
+    flight.confirm()
+    assert flight.given == 4
+    assert flight.current_targets["heading"] == 90.0
+
+
+def test_the_button_gives_the_brief_step_with_no_callout():
+    _, flight = briefed()
+    flight.instruct(at(0))
+
+    assert flight.current_callout is None
+    assert flight.current_off_brief is False
+
+
+def test_a_logged_off_brief_instruction_is_given_again_as_it_was():
+    """How a restarted sidecar replays an Off-Brief Instruction from its log."""
+    brief, flight = briefed(settle=10.0)
+    flight.instruct(at(0))
+    logged = Instruction("turn left heading 250", dict(HOLD, heading=250.0))
+
+    flight.instruct_off_brief(logged, at(20), callout="turn left heading two five zero")
+
+    assert flight.given == 2
+    assert flight.current_targets == dict(HOLD, heading=250.0)
+    assert flight.current_off_brief is True
+    assert flight.current_callout == "turn left heading two five zero"
+    assert flight.settling(at(25)) == {"heading": 5.0}
+    assert flight.instruct(at(60)) == brief[2]
+
+
+def test_a_callout_started_before_the_last_instruction_is_given_after_it():
+    """Typing began, then Give instruction was pressed, then the Callout was confirmed."""
+    _, flight = briefed(settle=10.0)
+    flight.instruct(at(0))
+    flight.instruct(at(25))
+    flight.propose("turn left heading two five zero", at(20))
+
+    flight.confirm()
+
+    # Given no earlier than the Instruction already in force: from 25 s, not 20 s,
+    # so heading settles until 35 s alongside the climb's altitude and airspeed.
+    assert flight.targets_at(at(22))["heading"] == 270.0
+    assert flight.settling(at(30)) == {"altitude": 5.0, "heading": 5.0, "airspeed": 5.0}
+    assert flight.current_off_brief is True

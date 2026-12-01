@@ -24,6 +24,7 @@ import pandas as pd
 
 from pilot_inference.angles import angular_diff
 from pilot_inference.capture.data_logger import CSV_FIELDS, TELEMETRY_FIELDS, WEATHER_FIELDS
+from pilot_inference.performance.callouts import parse_callout
 from pilot_inference.performance.features import METRICS, TARGET_COLUMN, compute_features
 
 # The columns the capture logger writes (identity, telemetry, weather), plus the
@@ -98,16 +99,38 @@ def _changed(metric: str, before: float, after: float) -> bool:
 
 
 @dataclass(frozen=True)
+class ProposedInstruction:
+    """
+    A Callout read as an Instruction, waiting for the Instructor to confirm it.
+
+    `named` is what the Callout said. `matches` is whether it agrees with the
+    Brief's next Instruction, which is then `instruction`; if not, `instruction`
+    is an Off-Brief Instruction made of the Callout. `can_confirm` is False for
+    an Off-Brief one before any Instruction has been given.
+    """
+
+    callout: str
+    at: datetime
+    named: dict[str, float]
+    matches: bool
+    instruction: Instruction
+    can_confirm: bool
+
+
+@dataclass(frozen=True)
 class _Given:
     """
     An instruction as given: when, every target in force from then on, and
-    when each target starts being scored, after its settle window.
+    when each target starts being scored, after its settle window. `callout`
+    is what was said, None when the button gave it.
     """
 
     at: datetime
     instruction: Instruction
     targets: dict[str, float]
     scored_from: dict[str, datetime]
+    callout: str | None = None
+    off_brief: bool = False
 
 
 class LiveFlight:
@@ -133,6 +156,8 @@ class LiveFlight:
         self.settle = settle
         # Instructions as given, in order.
         self._history: list[_Given] = []
+        # The latest Callout read, if the Instructor has not yet confirmed or dismissed it.
+        self.pending: ProposedInstruction | None = None
         self.scored_seconds_by_factor = {metric: 0.0 for metric in METRICS}
         # Per factor: when it was last scored, and when that scored stretch began.
         self._last_scored: dict[str, tuple[datetime, datetime]] = {}
@@ -157,6 +182,29 @@ class LiveFlight:
         """Every target the latest instruction left in force, settling or not."""
         return dict(self._history[-1].targets) if self._history else {}
 
+    @property
+    def current_at(self) -> datetime | None:
+        """
+        When the latest instruction was actually given. A confirmed Callout's
+        time is clamped to no earlier than the instruction before it, so this
+        can be later than the Proposed Instruction's `at`.
+        """
+        return self._history[-1].at if self._history else None
+
+    @property
+    def previous_targets(self) -> dict[str, float]:
+        """Every target in force before the latest instruction, empty for the first."""
+        return dict(self._history[-2].targets) if len(self._history) > 1 else {}
+
+    @property
+    def current_callout(self) -> str | None:
+        """What the Instructor said to give the latest instruction, None if the button gave it."""
+        return self._history[-1].callout if self._history else None
+
+    @property
+    def current_off_brief(self) -> bool:
+        return self._history[-1].off_brief if self._history else False
+
     def settling(self, at: datetime) -> dict[str, float]:
         """
         The factors still inside their settle window at `at`, with the seconds
@@ -173,9 +221,10 @@ class LiveFlight:
             if at < given.scored_from[metric]
         }
 
-    def instruct(self, at: datetime) -> Instruction | None:
+    def instruct(self, at: datetime, callout: str | None = None) -> Instruction | None:
         """
-        Put the next instruction in force from `at`, and return it.
+        Put the next instruction in force from `at`, and return it. `callout`
+        is what was said, when it was a Callout that matched.
 
         Returns None, changing nothing, once the brief is used up, so the last
         instruction stays in force until the flight ends.
@@ -183,7 +232,26 @@ class LiveFlight:
         if self.given >= len(self.brief):
             return None
         instruction = self.brief[self.given]
+        self._give(instruction, at, callout, off_brief=False)
+        return instruction
+
+    def instruct_off_brief(
+        self, instruction: Instruction, at: datetime, callout: str | None = None
+    ) -> None:
+        """
+        Put an Off-Brief Instruction in force from `at`, in place of the Brief's
+        next step: the Brief moves on past it. Targets it does not name carry
+        over from the instruction before. Allowed after the Brief is used up.
+        """
+        self._give(instruction, at, callout, off_brief=True)
+
+    def _give(
+        self, instruction: Instruction, at: datetime, callout: str | None, off_brief: bool
+    ) -> None:
         before = self._history[-1] if self._history else None
+        # A Callout can start before the last instruction was given; keep the history in time order.
+        if before is not None:
+            at = max(at, before.at)
         targets = {**(before.targets if before else {}), **instruction.targets}
         # Only a target whose value changes settles; one left alone or restated
         # at the same value keeps being scored.
@@ -193,8 +261,61 @@ class LiveFlight:
             else before.scored_from[metric]
             for metric in METRICS
         }
-        self._history.append(_Given(at, instruction, targets, scored_from))
-        return instruction
+        self._history.append(_Given(at, instruction, targets, scored_from, callout, off_brief))
+        # Whatever waited was read against the Brief as it stood.
+        self.pending = None
+
+    def propose(self, callout: str, at: datetime) -> ProposedInstruction | None:
+        """
+        Read `callout`, spoken at `at`, as a Proposed Instruction and make it
+        the one waiting, replacing any other. Gives nothing yet.
+
+        Returns None, with nothing waiting, when the Callout names no Target.
+        It matches when every Target it names equals the Brief's next
+        instruction's value for it, a Target that step leaves alone being what
+        carries over to it.
+        """
+        named = parse_callout(callout)
+        if named is None:
+            self.pending = None
+            return None
+        step = self.brief[self.given] if self.given < len(self.brief) else None
+        if step is None:
+            matches = False
+        else:
+            before = self._history[-1].targets if self._history else {}
+            in_step = {**before, **step.targets}
+            matches = all(
+                metric in in_step and not _changed(metric, in_step[metric], value)
+                for metric, value in named.items()
+            )
+        self.pending = ProposedInstruction(
+            callout=callout,
+            at=at,
+            named=named,
+            matches=matches,
+            instruction=step if matches else Instruction(callout, named),
+            # A Flight's first Instruction comes from the Brief, so every Target starts set.
+            can_confirm=matches or bool(self._history),
+        )
+        return self.pending
+
+    def confirm(self) -> Instruction | None:
+        """
+        Give the waiting Proposed Instruction, at the moment it was spoken, and
+        return it. Returns None, changing nothing, if none waits or it cannot be confirmed.
+        """
+        proposal = self.pending
+        if proposal is None or not proposal.can_confirm:
+            return None
+        if proposal.matches:
+            return self.instruct(proposal.at, callout=proposal.callout)
+        self.instruct_off_brief(proposal.instruction, proposal.at, callout=proposal.callout)
+        return proposal.instruction
+
+    def dismiss(self) -> None:
+        """Drop the waiting Proposed Instruction. Nothing changes and the Brief does not advance."""
+        self.pending = None
 
     def _in_force(self, at: datetime) -> int | None:
         """Index into the history of the instruction in force at `at`, if any."""

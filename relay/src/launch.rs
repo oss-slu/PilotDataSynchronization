@@ -834,12 +834,11 @@ print("to stderr", file=sys.stderr, flush=True)
         }
         assert_eq!(sidecar.state(), ProcessState::Exited(Some(0)));
         // Everything written before the exit is still delivered.
+        // Generous, because a loaded machine can be slow to drain the pipe.
         let mut rest = Vec::new();
-        for _ in 0..50 {
+        let drained_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rest.is_empty() && std::time::Instant::now() < drained_by {
             rest.extend(sidecar.take_events());
-            if !rest.is_empty() {
-                break;
-            }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         assert_eq!(

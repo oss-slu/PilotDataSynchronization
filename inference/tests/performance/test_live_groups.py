@@ -666,3 +666,477 @@ def test_without_json_the_console_reads_as_before(tmp_path, monkeypatch, capsys)
     assert "Pilot p1, flight f2" in out
     assert "Instruction 1/4 given: hold 270" in out
     assert "Stopped. 0s scored over 1 instruction(s)." in out
+
+
+# --- Callouts over --json (#294) ----------------------------------------------
+#
+# The relay sends a typed Callout on stdin as `callout <time> <text>`, where the
+# time is when it started being spoken, then `confirm` or `dismiss`. `hold` at
+# the Callout's start keeps Samples from being scored until it is confirmed or
+# dismissed, so a backdated Instruction is scored exactly. Terms: GLOSSARY.md.
+
+
+def spoken(seconds_ago: float = 0.0) -> str:
+    return (now() - timedelta(seconds=seconds_ago)).isoformat(timespec="milliseconds")
+
+
+def test_a_matching_callout_is_proposed_then_given_when_it_was_spoken(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    when = spoken(5)
+    callout = "fly heading two seven zero, maintain three thousand"
+
+    run_live_groups(
+        monkeypatch, brief_path, csv_path, "f2", [f"callout {when} {callout}", "confirm", "q"], "--json"
+    )
+
+    parsed = events(capsys.readouterr().out)
+    assert kinds(parsed) == ["fitting", "cohort", "started", "proposed", "instruction", "stopped"]
+    proposed = only(parsed, "proposed")
+    assert proposed["callout"] == callout
+    assert proposed["at"] == when
+    assert proposed["targets"] == {"heading": 270.0, "altitude": 3000.0}
+    assert proposed["matches"] is True
+    assert proposed["text"] == "hold 270"
+    assert proposed["can_confirm"] is True
+    given = only(parsed, "instruction")
+    assert (given["given"], given["text"]) == (1, "hold 270")
+    assert given["callout"] == callout
+    assert given["off_brief"] is False
+    # Settling since the words, 5 s ago, not since the confirm.
+    assert all(seconds in (25, 26) for seconds in given["settling"].values()), given["settling"]
+    row = logged_instructions(csv_path, "f2")[0]
+    assert row["timestamp"] == when
+    assert row["callout"] == callout
+    assert row["off_brief"] == "false"
+
+
+def test_an_off_brief_callout_is_given_in_place_of_the_next_step(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f1",
+        [f"callout {spoken()} turn left heading two five zero", "confirm", "q"],
+        "--json",
+    )
+
+    parsed = events(capsys.readouterr().out)
+    proposed = only(parsed, "proposed")
+    assert proposed["matches"] is False
+    assert proposed["text"] == "turn left heading two five zero"
+    assert proposed["next"] == "turn 360"
+    given = only(parsed, "instruction")
+    assert (given["given"], given["off_brief"]) == (3, True)
+    assert given["text"] == "turn left heading two five zero"
+    # The climb's altitude carries over; the Brief moves past the turn it replaced.
+    assert given["targets"]["heading"] == 250.0
+    assert given["targets"]["altitude"] == 4000.0
+    assert given["next"] == "descend 3000"
+    row = logged_instructions(csv_path, "f1")[2]
+    assert row["instruction"] == "turn left heading two five zero"
+    assert row["callout"] == "turn left heading two five zero"
+    assert row["off_brief"] == "true"
+    assert row["target_heading"] == "250.000000"
+
+
+def test_a_callout_naming_no_target_is_not_understood(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f1", [f"callout {spoken()} roger", "q"], "--json")
+
+    parsed = events(capsys.readouterr().out)
+    assert only(parsed, "not_understood")["callout"] == "roger"
+    assert "proposed" not in kinds(parsed)
+    assert "instruction" not in kinds(parsed)
+
+
+def test_a_callout_without_a_time_was_spoken_now(tmp_path, monkeypatch, capsys):
+    """Typed at the console by hand, a Callout needs no time."""
+    brief_path, csv_path = flown_halfway(tmp_path)
+    before = now()
+
+    run_live_groups(
+        monkeypatch, brief_path, csv_path, "f1", ["callout turn left heading two five zero", "q"], "--json"
+    )
+
+    proposed = only(events(capsys.readouterr().out), "proposed")
+    assert proposed["callout"] == "turn left heading two five zero"
+    assert before <= datetime.fromisoformat(proposed["at"]) <= now()
+
+
+def test_a_dismissed_callout_gives_nothing(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f1",
+        [f"callout {spoken()} turn left heading two five zero", "dismiss", "confirm", "q"],
+        "--json",
+    )
+
+    parsed = events(capsys.readouterr().out)
+    assert "proposed" in kinds(parsed)
+    assert "instruction" not in kinds(parsed)
+    assert len(logged_instructions(csv_path, "f1")) == 2
+
+
+def test_the_first_instruction_cannot_be_an_off_brief_callout(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f2",
+        [f"callout {spoken()} turn left heading two five zero", "confirm", "q"],
+        "--json",
+    )
+
+    parsed = events(capsys.readouterr().out)
+    assert only(parsed, "proposed")["can_confirm"] is False
+    assert "instruction" not in kinds(parsed)
+    assert logged_instructions(csv_path, "f2") == []
+
+
+def test_the_button_records_no_callout(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", ["", "q"], "--json")
+
+    given = only(events(capsys.readouterr().out), "instruction")
+    assert given["callout"] is None
+    assert given["off_brief"] is False
+    row = logged_instructions(csv_path, "f2")[0]
+    assert (row["callout"], row["off_brief"]) == ("", "false")
+
+
+def test_a_restart_replays_an_off_brief_instruction_as_logged(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f1",
+        [f"callout {spoken()} turn left heading two five zero", "confirm", "q"],
+        "--json",
+    )
+    capsys.readouterr()
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["", "q"], "--json")
+
+    parsed = events(capsys.readouterr().out)
+    resumed = only(parsed, "resumed")
+    assert (resumed["given"], resumed["text"]) == (3, "turn left heading two five zero")
+    assert resumed["targets"]["heading"] == 250.0
+    given = only(parsed, "instruction")
+    assert (given["given"], given["text"]) == (4, "descend 3000")
+
+
+# Holding Samples while a Callout waits.
+
+
+def data_rows(csv_path) -> list[dict]:
+    with csv_path.open(newline="", encoding="utf-8") as handle:
+        return list(csv.DictReader(handle))
+
+
+def wait_for_rows(csv_path, count: int) -> list[dict]:
+    deadline = time.monotonic() + 10
+    while len(rows := data_rows(csv_path)) < count:
+        assert time.monotonic() < deadline, f"{len(rows)} of {count} rows written"
+        time.sleep(0.05)
+    return rows
+
+
+class Sidecar:
+    """The events a running main() has written so far, read as lines are typed."""
+
+    def __init__(self, capsys):
+        self.capsys = capsys
+        self.seen: list[dict] = []
+
+    def read(self) -> list[dict]:
+        self.seen.extend(events(self.capsys.readouterr().out))
+        return self.seen
+
+    def port(self) -> int:
+        return only(self.read(), "started")["port"]
+
+
+def test_samples_wait_while_a_callout_does_and_are_scored_against_it(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    sidecar = Sidecar(capsys)
+    started_speaking = {}
+
+    def hold() -> str:
+        started_speaking["at"] = spoken()
+        return "hold"
+
+    def fly_while_typing() -> str:
+        replay(wobbly_flight(20), "127.0.0.1", sidecar.port(), hz=0)
+        time.sleep(0.5)
+        assert data_rows(csv_path) == [], "Samples were scored while the Callout waited"
+        return f"callout {started_speaking['at']} turn right heading three six zero"
+
+    def written() -> str:
+        wait_for_rows(csv_path, 20)
+        return "q"
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f2",
+        ["", hold, fly_while_typing, "confirm", written],
+        "--json",
+        "--settle",
+        "0",
+    )
+
+    rows = data_rows(csv_path)
+    assert len(rows) == 20
+    # Flown after the words, so judged against the turn they asked for, not heading 270.
+    assert {row["target_heading"] for row in rows} == {"360.000000"}
+
+
+def test_dismissing_releases_the_held_samples_against_the_instruction_in_force(
+    tmp_path, monkeypatch, capsys
+):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    sidecar = Sidecar(capsys)
+
+    def fly_while_typing() -> str:
+        replay(wobbly_flight(20), "127.0.0.1", sidecar.port(), hz=0)
+        time.sleep(0.5)
+        assert data_rows(csv_path) == []
+        return f"callout {spoken()} turn right heading three six zero"
+
+    def written() -> str:
+        wait_for_rows(csv_path, 20)
+        return "q"
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f2",
+        ["", "hold", fly_while_typing, "dismiss", written],
+        "--json",
+        "--settle",
+        "0",
+    )
+
+    assert {row["target_heading"] for row in data_rows(csv_path)} == {"270.000000"}
+
+
+def test_a_hold_ends_by_itself_after_the_limit(tmp_path, monkeypatch, capsys):
+    """A Callout started and forgotten must not pause scoring for the rest of the Flight."""
+    brief_path, csv_path = flown_halfway(tmp_path)
+    sidecar = Sidecar(capsys)
+
+    def fly() -> str:
+        replay(wobbly_flight(20), "127.0.0.1", sidecar.port(), hz=0)
+        wait_for_rows(csv_path, 20)
+        return "q"
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f2",
+        ["", "hold", fly],
+        "--json",
+        "--settle",
+        "0",
+        "--hold-limit",
+        "0.5",
+    )
+
+    assert {row["target_heading"] for row in data_rows(csv_path)} == {"270.000000"}
+
+
+def test_a_callout_typed_before_the_last_instruction_is_logged_after_it(tmp_path, monkeypatch, capsys):
+    """Typing began, Give instruction was pressed, then the Callout was confirmed."""
+    brief_path, csv_path = flown_halfway(tmp_path)
+    typing_began = spoken(2)
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f2",
+        ["", f"callout {typing_began} turn left heading two five zero", "confirm", "q"],
+        "--json",
+    )
+
+    first, second = logged_instructions(csv_path, "f2")
+    # The instructions file stays in the order they took effect.
+    assert datetime.fromisoformat(second["timestamp"]) >= datetime.fromisoformat(first["timestamp"])
+
+
+# The Flight's log: stderr, which the relay writes to <flight id>.log. Target
+# changes are kept there in words, for whoever reads the log by hand later.
+
+
+def stderr_lines(capsys) -> list[str]:
+    return capsys.readouterr().err.splitlines()
+
+
+def line_with(lines: list[str], *parts: str) -> str:
+    matching = [line for line in lines if all(part in line for part in parts)]
+    assert matching, f"no log line with {parts}:\n" + "\n".join(lines)
+    return matching[0]
+
+
+def test_the_log_says_which_targets_each_instruction_changed(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f1",
+        [f"callout {spoken(1)} turn left heading two five zero", "confirm", "", "q"],
+        "--json",
+    )
+
+    lines = stderr_lines(capsys)
+    off_brief = line_with(lines, "Instruction 3/4", "turn left heading two five zero", "Off-Brief")
+    assert "heading 270 -> 250" in off_brief
+    assert "altitude" not in off_brief, "only what changed"
+    assert '"turn left heading two five zero"' in off_brief, "the Callout as typed"
+    button = line_with(lines, "Instruction 4/4", "descend 3000")
+    assert "altitude 4000 -> 3000" in button
+    assert "Off-Brief" not in button
+    # Each line says when it was written.
+    assert off_brief.startswith("[")
+
+
+def test_the_log_keeps_proposals_dismissals_and_holds(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f1",
+        [
+            "hold",
+            f"callout {spoken()} roger",
+            f"callout {spoken()} turn left heading two five zero",
+            "dismiss",
+            "q",
+        ],
+        "--json",
+    )
+
+    lines = stderr_lines(capsys)
+    line_with(lines, "Holding Samples")
+    line_with(lines, "Not understood", '"roger"')
+    line_with(lines, "Proposed", '"turn left heading two five zero"', "Off-Brief")
+    line_with(lines, "Dismissed", '"turn left heading two five zero"')
+    line_with(lines, "Released")
+
+
+def test_the_log_says_when_a_hold_ran_out(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    def wait_past_the_limit() -> str:
+        time.sleep(0.8)
+        return "q"
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f1",
+        ["hold", wait_past_the_limit],
+        "--json",
+        "--hold-limit",
+        "0.3",
+    )
+
+    line_with(stderr_lines(capsys), "Released", "limit")
+
+
+def test_the_log_keeps_when_a_late_callout_was_spoken_and_when_it_took_effect(
+    tmp_path, monkeypatch, capsys
+):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    typing_began = spoken(2)
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f2",
+        ["", f"callout {typing_began} turn left heading two five zero", "confirm", "q"],
+        "--json",
+    )
+
+    given = logged_instructions(csv_path, "f2")[1]["timestamp"]
+    line = line_with(stderr_lines(capsys), "Instruction 2/4")
+    local = lambda iso: datetime.fromisoformat(iso).astimezone().strftime("%H:%M:%S")
+    assert f"spoken {local(typing_began)}" in line
+    assert f"given from {local(given)}" in line
+
+
+def test_a_callout_not_understood_stops_holding_the_samples(tmp_path, monkeypatch, capsys):
+    """Nothing is left to confirm or dismiss, so scoring must not wait for the hold limit."""
+    brief_path, csv_path = flown_halfway(tmp_path)
+    sidecar = Sidecar(capsys)
+
+    def fly() -> str:
+        replay(wobbly_flight(20), "127.0.0.1", sidecar.port(), hz=0)
+        wait_for_rows(csv_path, 20)
+        return "q"
+
+    run_live_groups(
+        monkeypatch,
+        brief_path,
+        csv_path,
+        "f2",
+        ["", "hold", f"callout {spoken()} roger", fly],
+        "--json",
+        "--settle",
+        "0",
+    )
+
+    assert len(data_rows(csv_path)) == 20
+
+
+def test_the_log_says_when_stopping_released_a_hold(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    port = {}
+
+    def fly_while_typing() -> str:
+        port["n"] = only(events(capsys.readouterr().out), "started")["port"]
+        replay(wobbly_flight(5), "127.0.0.1", port["n"], hz=0)
+        time.sleep(0.5)
+        return "q"
+
+    run_live_groups(
+        monkeypatch, brief_path, csv_path, "f2", ["", "hold", fly_while_typing], "--json"
+    )
+
+    line_with(stderr_lines(capsys), "Released 5 held Samples")
+    assert len(data_rows(csv_path)) == 5
+
+
+def test_an_instructions_file_from_before_callouts_is_refused_with_a_remedy(tmp_path, monkeypatch):
+    brief_path = tmp_path / "brief.csv"
+    brief_path.write_text(FOUR_STEP_BRIEF)
+    csv_path = tmp_path / "live.csv"
+    old_columns = [c for c in INSTRUCTION_FIELDS if c not in ("callout", "off_brief")]
+    instructions_path(csv_path).write_text(",".join(old_columns) + "\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as refused:
+        run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["q"])
+
+    message = str(refused.value)
+    assert str(instructions_path(csv_path)) in message
+    assert "callout" in message

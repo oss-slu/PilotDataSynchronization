@@ -29,6 +29,8 @@ EVENT_KINDS = (
     "relay",
     "status",
     "instruction",
+    "proposed",
+    "not_understood",
     "exhausted",
     "stopped",
     "error",

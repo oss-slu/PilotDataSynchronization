@@ -31,6 +31,8 @@ Start the components in this order: iMotions (or the mock server) → relay → 
 
 Lab PCs do not need to build anything. Download `PilotDataSync.xpl` and `relay.exe` from the repo's [GitHub Releases page](https://github.com/oss-slu/PilotDataSynchronization/releases).
 
+Setting up the lab PC for a new release, step by step and with what to check: [docs/lab_setup.md](docs/lab_setup.md).
+
 - `PilotDataSync.xpl` goes into X-Plane's `Resources/plugins/PilotDataSync/win_x64/` folder. See [1. X-Plane plugin](#1-x-plane-plugin).
 - `relay.exe` can live anywhere. Run it by double-clicking it. It needs no VC++ redistributable. Double-clicking it opens a console window next to the relay window, where its diagnostic messages go (see [2. Relay](#2-relay)).
 
@@ -81,7 +83,7 @@ The build produces `xplane_plugin/build/PilotDataSync.xpl`.
 Install it into your X-Plane installation using the SDK 3.0 packaging schema, `<plugin name>/<ABI>/<plugin name>.xpl`, beneath `Resources/plugins`:
 
 ```
-X-Plane 12/Resources/plugins/PilotDataSync/win_x64/PilotDataSync.xpl
+X-Plane 11/Resources/plugins/PilotDataSync/win_x64/PilotDataSync.xpl
 ```
 
 Substitute `mac_x64` or `lin_x64` for `win_x64` on those platforms. This layout is documented in `SDK/README.txt` inside the SDK that Meson downloads to `xplane_plugin/subprojects/x-plane-sdk-4.0.1/`.
@@ -166,7 +168,7 @@ The relay can start and stop the logger itself, so no terminal is needed. The ad
    - connects TCP to the address in the iMotions box if it is not already connected, and points the mirror at the logger. It keeps retrying the mirror until the logger is listening, which takes a few seconds under `uv`.
 3. **Stop.** `Stop` ends the logger and shows how many Samples were written. The iMotions connection stays up.
 
-**Live groups mode (#293).** Choose `Live groups` on the New flight screen and pick a Brief from `inference/briefs/`. `Start flight` then records the Flight with its Brief and starts the live groups sidecar in place of the logger, writing `inference/data/live_flights/<flight id>.csv`, its Instructions to `<flight id>_instructions.csv` and its output to `<flight id>.log` beside it. The mirror is pointed at the sidecar as it is at the logger. The panel shows the Instruction in force, the next one, the Targets, the scored time and the Performance group once enough is scored, with a map of the reference cohort and the Pilot as a moving dot. Press `Give instruction` at the moment each Instruction is spoken. `Stop` asks the sidecar to write out its files and quit, and ends it after a grace period if it does not. The reference cohort is synthetic pilots until real pilots have Targets, so the group is a demonstration, not a measurement.
+**Live groups mode (#293).** Choose `Live groups` on the New flight screen and pick a Brief from `inference/briefs/`. `Start flight` then records the Flight with its Brief and starts the live groups sidecar in place of the logger, writing `inference/data/live_flights/<flight id>.csv`, its Instructions to `<flight id>_instructions.csv` and its output to `<flight id>.log` beside it. The mirror is pointed at the sidecar as it is at the logger. The panel shows the Instruction in force, the next one, the Targets, the scored time and the Performance group once enough is scored, with a map of the reference cohort and the Pilot as a moving dot. Press `Give instruction` at the moment each Instruction is spoken, or type what you said into the `Callout` box and press Enter. The panel then shows the Targets read from the Callout and whether they match the Brief's next Instruction; `Confirm` gives it as if at the moment you started typing, and `Dismiss` drops it. Scoring waits while a Callout is being typed or waits for Confirm, so the Pilot's reaction is scored against the right Targets. Each Instruction, with the Targets it changed, is written in words to `<flight id>.log` (see `GLOSSARY.md` for Callout and Off-Brief Instruction). `Stop` asks the sidecar to write out its files and quit, and ends it after a grace period if it does not. The reference cohort is synthetic pilots until real pilots have Targets, so the group is a demonstration, not a measurement.
 
 `Merge flights` rebuilds `inference/data/all_flights.csv` from every per-Flight file. The per-Flight files are never changed, so merging is always safe to repeat. Pilot metadata is not merged in, because it checks the Performance groups and must not shape them (`docs/adr/0001`). The merge's output goes to `inference/data/merge_flights.log`.
 

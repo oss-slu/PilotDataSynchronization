@@ -75,6 +75,33 @@ pub struct Status {
     pub position: Option<MapPoint>,
 }
 
+/// A Callout the sidecar read as a Proposed Instruction, waiting for the
+/// Instructor to confirm or dismiss it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct Proposal {
+    /// The Callout as typed.
+    #[serde(default)]
+    pub callout: String,
+    /// When the Callout was spoken (RFC 3339), as the relay sent it.
+    #[serde(default)]
+    pub at: String,
+    /// The Targets the Callout names, by factor.
+    #[serde(default)]
+    pub targets: BTreeMap<String, f64>,
+    /// Whether every Target it names equals the Brief's next Instruction.
+    #[serde(default)]
+    pub matches: bool,
+    /// The text the Instruction would have.
+    #[serde(default)]
+    pub text: String,
+    /// False for a mismatch before the Flight's first Instruction.
+    #[serde(default)]
+    pub can_confirm: bool,
+    /// The Brief's next Instruction. `None` once the Brief is used up.
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
 /// One event from the sidecar.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ListenerEvent {
@@ -114,6 +141,16 @@ pub enum ListenerEvent {
         next: Option<String>,
         settling: BTreeMap<String, u32>,
         targets: BTreeMap<String, f64>,
+        /// The Callout it was given from. `None` for Give instruction.
+        callout: Option<String>,
+        /// Given from a Callout that did not match the Brief.
+        off_brief: bool,
+    },
+    /// A Callout read as a Proposed Instruction.
+    Proposed(Proposal),
+    /// A Callout that names no Target, so proposes nothing.
+    NotUnderstood {
+        callout: String,
     },
     Relay {
         /// `connected`, `failed` or `disconnected`.
@@ -188,6 +225,20 @@ struct Given {
     settling: BTreeMap<String, u32>,
     #[serde(default)]
     targets: BTreeMap<String, f64>,
+}
+
+#[derive(Deserialize)]
+struct CalloutGiven {
+    #[serde(default)]
+    callout: Option<String>,
+    #[serde(default)]
+    off_brief: bool,
+}
+
+#[derive(Deserialize)]
+struct NotUnderstood {
+    #[serde(default)]
+    callout: String,
 }
 
 #[derive(Deserialize)]
@@ -268,7 +319,8 @@ pub fn parse_event(line: &str) -> Option<ListenerEvent> {
             }
         }
         "instruction" => {
-            let e: Given = serde_json::from_value(value).ok()?;
+            let e: Given = serde_json::from_value(value.clone()).ok()?;
+            let c: CalloutGiven = serde_json::from_value(value).ok()?;
             ListenerEvent::Instruction {
                 given: e.given,
                 total: e.total,
@@ -276,6 +328,15 @@ pub fn parse_event(line: &str) -> Option<ListenerEvent> {
                 next: e.next,
                 settling: e.settling,
                 targets: e.targets,
+                callout: c.callout,
+                off_brief: c.off_brief,
+            }
+        }
+        "proposed" => ListenerEvent::Proposed(serde_json::from_value(value).ok()?),
+        "not_understood" => {
+            let e: NotUnderstood = serde_json::from_value(value).ok()?;
+            ListenerEvent::NotUnderstood {
+                callout: e.callout,
             }
         }
         "relay" => {
@@ -592,6 +653,8 @@ mod tests {
             "exhausted",
             "fitting",
             "instruction",
+            "not_understood",
+            "proposed",
             "relay",
             "resumed",
             "started",
@@ -669,6 +732,64 @@ mod tests {
         match parse_event(RESUMED) {
             // RESUMED was written before targets existed: a missing field is empty.
             Some(ListenerEvent::Resumed { targets, .. }) => assert!(targets.is_empty()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // --- Callouts (#294) -------------------------------------------------------
+
+    #[test]
+    fn a_proposed_instruction_is_read() {
+        let line = r#"{"event":"proposed","v":1,"callout":"turn left heading two five zero",
+            "at":"2026-12-01T10:02:00.000-06:00","targets":{"heading":250.0},
+            "matches":false,"text":"turn left heading two five zero","can_confirm":true,
+            "next":"Turn right heading 360"}"#;
+        assert_eq!(
+            parse_event(line),
+            Some(ListenerEvent::Proposed(Proposal {
+                callout: "turn left heading two five zero".into(),
+                at: "2026-12-01T10:02:00.000-06:00".into(),
+                targets: [("heading".to_string(), 250.0)].into(),
+                matches: false,
+                text: "turn left heading two five zero".into(),
+                can_confirm: true,
+                next: Some("Turn right heading 360".into()),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_callout_not_understood_is_read() {
+        assert_eq!(
+            parse_event(r#"{"event":"not_understood","v":1,"callout":"roger"}"#),
+            Some(ListenerEvent::NotUnderstood {
+                callout: "roger".into()
+            })
+        );
+    }
+
+    #[test]
+    fn an_instruction_says_whether_it_came_from_a_callout_and_was_off_brief() {
+        let line = r#"{"event":"instruction","v":1,"given":3,"total":4,
+            "text":"turn left heading two five zero","callout":"turn left heading two five zero",
+            "off_brief":true}"#;
+        match parse_event(line) {
+            Some(ListenerEvent::Instruction {
+                callout, off_brief, ..
+            }) => {
+                assert_eq!(callout.as_deref(), Some("turn left heading two five zero"));
+                assert!(off_brief);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Given with the button: no Callout.
+        match parse_event(r#"{"event":"instruction","v":1,"given":1,"callout":null,"off_brief":false}"#) {
+            Some(ListenerEvent::Instruction {
+                callout, off_brief, ..
+            }) => {
+                assert_eq!(callout, None);
+                assert!(!off_brief);
+            }
             other => panic!("{other:?}"),
         }
     }
