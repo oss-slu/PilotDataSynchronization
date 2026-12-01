@@ -5,12 +5,14 @@ import queue
 import re
 import socket
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
 import pytest
 
 from pilot_inference.capture.replay import replay
+from pilot_inference.events import encode
 from pilot_inference.performance.features import METRICS, compute_features
 from pilot_inference.performance.live import LIVE_CSV_FIELDS, Instruction, LiveFlight, load_brief
 from pilot_inference.performance.live_groups import (
@@ -25,7 +27,9 @@ from pilot_inference.performance.live_groups import (
     record_samples,
     reference_cohort,
     status_line,
+    status_payload,
 )
+from tests.listener_contract import assert_in_contract, strict_json
 
 T0 = datetime(2026, 10, 26, 15, 0, tzinfo=timezone.utc)
 HOLD = {"altitude": 3000.0, "heading": 270.0, "vertical_speed": 0.0, "airspeed": 100.0}
@@ -300,12 +304,17 @@ def flown_halfway(tmp_path, flight_id="f1"):
     return brief_path, csv_path
 
 
-def run_live_groups(monkeypatch, brief_path, csv_path, flight_id, typed):
-    """main() with `typed` as the lines entered at the console."""
+def run_live_groups(monkeypatch, brief_path, csv_path, flight_id, typed, *extra):
+    """main() with `typed` as the lines entered at the console; a callable is called for its line."""
     lines = iter(typed)
-    monkeypatch.setattr("builtins.input", lambda: next(lines))
+
+    def read():
+        line = next(lines)
+        return line() if callable(line) else line
+
+    monkeypatch.setattr("builtins.input", read)
     main(["--brief", str(brief_path), "--port", "0", "--csv", str(csv_path),
-          "--pilot-id", "p1", "--flight-id", flight_id, "--interval", "3600"])
+          "--pilot-id", "p1", "--flight-id", flight_id, "--interval", "3600", *extra])
 
 
 def logged_instructions(csv_path, flight_id):
@@ -365,3 +374,271 @@ def test_resuming_with_a_brief_whose_targets_changed_is_refused(tmp_path, monkey
 
     assert "altitude" in str(refused.value)
     assert len(logged_instructions(csv_path, "f1")) == 2
+
+
+# --- The status as data (docs/adr/0005) -------------------------------------
+#
+# status_payload is what both the console line and the relay's window are made
+# from, so the two cannot drift apart.
+
+
+def decoded(payload: dict) -> dict:
+    """The payload as the relay receives it, in a shape the relay is tested against."""
+    event = strict_json(encode("status", at=now().isoformat(), **payload))
+    assert_in_contract(event)
+    return event
+
+
+def test_the_status_waits_for_the_first_instruction(reference):
+    flight = LiveFlight([Instruction("hold", dict(HOLD))], "p1", "f1")
+    payload = decoded(status_payload(flight, reference, 60, at(0)))
+    assert payload["state"] == "waiting"
+    assert (payload["given"], payload["total"]) == (0, 1)
+
+
+def test_the_status_names_every_factor_settling_before_anything_is_scored(reference):
+    flight = LiveFlight([Instruction("hold", dict(HOLD))], "p1", "f1", settle=timedelta(seconds=30))
+    flight.instruct(at(0))
+    payload = decoded(status_payload(flight, reference, 60, at(10)))
+    assert payload["state"] == "nothing_scored"
+    assert (payload["given"], payload["total"]) == (1, 1)
+    assert sorted(payload["settling"]) == sorted(METRICS)
+    assert payload["settling_all"] is True
+    assert payload["group"] is None
+
+
+def test_the_status_names_only_the_factors_still_settling(reference):
+    brief = [Instruction("hold 270", dict(HOLD)), Instruction("turn 360", {"heading": 360.0})]
+    flight = LiveFlight(brief, "p1", "f1", settle=timedelta(seconds=10))
+    flight.instruct(at(0))
+    flight.instruct(at(20))
+    payload = decoded(status_payload(flight, reference, 60, at(25)))
+    assert payload["settling"] == ["heading"]
+    assert payload["settling_all"] is False
+
+
+def test_the_status_gives_a_group_only_after_enough_scored_time(reference):
+    flight = LiveFlight([Instruction("hold", dict(HOLD))], "p1", "f1", settle=timedelta(0))
+    flight.instruct(at(0))
+    telemetry = wobbly_flight(2000)
+    telemetry[["roll", "pitch", "yaw", "g_force"]] = 0.0
+    rows = telemetry.to_dict("records")
+    for i, values in enumerate(rows[:400]):
+        flight.add_sample(values, at(i * 0.05))
+
+    early = decoded(status_payload(flight, reference, 60, at(20)))
+    assert early["state"] == "scoring"
+    assert early["provisional"] is True
+    assert early["group"] is None
+    assert early["min_scored"] == 60
+    assert 15 < early["scored_seconds"] < 25
+    assert set(early["features"]) == set(METRICS)
+    assert set(early["features"]["altitude"]) == {"std", "abs_bias"}
+
+    for i, values in enumerate(rows[400:], start=400):
+        flight.add_sample(values, at(i * 0.05))
+    late = decoded(status_payload(flight, reference, 60, at(100)))
+    pilots = flight.pilot_features()
+    assert late["provisional"] is False
+    assert late["group"] == int(reference.assign(pilots)["group"].iloc[0])
+    assert late["features"]["altitude"]["std"] == pytest.approx(pilots["altitude_std"].iloc[0])
+    assert late["features"]["heading"]["abs_bias"] == pytest.approx(
+        pilots["heading_abs_bias"].iloc[0]
+    )
+
+
+def test_a_factor_with_nothing_scored_is_null_and_keeps_the_group_provisional(reference):
+    # The turn comes just before the hold's settle window ends, so heading has
+    # settled ever since while the other factors have scored for 29 s.
+    brief = [Instruction("hold 270", dict(HOLD)), Instruction("turn 360", {"heading": 360.0})]
+    flight = LiveFlight(brief, "p1", "f1", settle=timedelta(seconds=30))
+    flight.instruct(at(0))
+    flight.instruct(at(29))
+    telemetry = wobbly_flight(1180)
+    telemetry[["roll", "pitch", "yaw", "g_force"]] = 0.0
+    for i, values in enumerate(telemetry.to_dict("records")):
+        flight.add_sample(values, at(i * 0.05))
+
+    payload = decoded(status_payload(flight, reference, 20, at(59)))
+    assert payload["features"]["altitude"]["std"] is not None
+    assert payload["features"]["heading"] == {"std": None, "abs_bias": None}
+    assert payload["provisional"] is True
+    assert payload["group"] is None
+
+
+# --- --json: what the relay reads (docs/adr/0005) ---------------------------
+
+
+def events(out: str) -> list[dict]:
+    """Every stdout line as an event. Fails on any line that is not one the relay is tested against."""
+    parsed = [strict_json(line) for line in out.splitlines()]
+    for event in parsed:
+        assert isinstance(event, dict) and "event" in event and event["v"] == 1, event
+        assert_in_contract(event)
+    return parsed
+
+
+def kinds(parsed: list[dict]) -> list[str]:
+    return [event["event"] for event in parsed]
+
+
+def only(parsed: list[dict], kind: str) -> dict:
+    matching = [event for event in parsed if event["event"] == kind]
+    assert len(matching) == 1, kinds(parsed)
+    return matching[0]
+
+
+def test_with_json_stdout_carries_events_and_nothing_else(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", ["", "q"], "--json")
+
+    parsed = events(capsys.readouterr().out)
+    assert kinds(parsed) == ["fitting", "cohort", "started", "instruction", "stopped"]
+
+
+def test_the_started_event_says_where_the_relay_should_mirror_to(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", ["q"], "--json")
+
+    started = only(events(capsys.readouterr().out), "started")
+    # --port 0 lets the system choose, so the event must carry the port it chose.
+    assert started["port"] > 0
+    assert started["pilot_id"] == "p1"
+    assert started["flight_id"] == "f2"
+    assert started["csv"] == str(csv_path)
+    assert started["instructions_csv"] == str(instructions_path(csv_path))
+    assert started["total"] == 4
+    assert started["next"] == "hold 270"
+    assert started["unnamed_pilot"] is False
+
+
+def test_the_cohort_events_say_how_the_groups_were_fitted(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", ["q"], "--json")
+
+    parsed = events(capsys.readouterr().out)
+    fitting = only(parsed, "fitting")
+    assert (fitting["k"], fitting["cohort_pilots"], fitting["seed"]) == (3, 15, 0)
+    cohort = only(parsed, "cohort")
+    assert 0 <= cohort["agreement"] <= 1
+    assert "group 0" in cohort["description"]
+
+
+def test_an_instruction_event_says_what_was_given_and_what_is_next(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", ["", "q"], "--json")
+
+    given = only(events(capsys.readouterr().out), "instruction")
+    assert (given["given"], given["total"]) == (1, 4)
+    assert given["text"] == "hold 270"
+    assert given["next"] == "climb 4000"
+    # The first instruction sets every target, so every factor settles for the default 30 s.
+    assert given["settling"] == {metric: 30 for metric in METRICS}
+
+
+def test_a_resumed_flight_says_where_it_carries_on(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["", "q"], "--json")
+
+    parsed = events(capsys.readouterr().out)
+    assert kinds(parsed) == ["fitting", "cohort", "started", "resumed", "instruction", "stopped"]
+    resumed = only(parsed, "resumed")
+    assert (resumed["given"], resumed["total"]) == (2, 4)
+    assert resumed["text"] == "climb 4000"
+    assert resumed["next"] == "turn 360"
+    # The climb's settle window, 30 s from 10 s ago, is still running.
+    assert set(resumed["settling"]) == {"altitude"}
+    assert resumed["settling"]["altitude"] in (19, 20)
+    given = only(parsed, "instruction")
+    assert (given["given"], given["text"], given["next"]) == (3, "turn 360", "descend 3000")
+
+
+def test_running_out_of_brief_is_reported_and_is_not_an_error(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["", "", "", "q"], "--json")
+
+    parsed = events(capsys.readouterr().out)
+    assert kinds(parsed)[-3:] == ["instruction", "exhausted", "stopped"]
+    assert [e["next"] for e in parsed if e["event"] == "instruction"] == ["descend 3000", None]
+    assert "error" not in kinds(parsed)
+    stopped = only(parsed, "stopped")
+    assert stopped["given"] == 4
+    assert stopped["scored_seconds"] == 0
+
+
+def test_a_refused_resume_is_an_error_event_and_still_exits(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    brief_path.write_text(FOUR_STEP_BRIEF.replace("climb 4000,,4000", "climb 5000,,5000"))
+
+    with pytest.raises(SystemExit) as refused:
+        run_live_groups(monkeypatch, brief_path, csv_path, "f1", ["q"], "--json")
+
+    assert refused.value.code not in (0, None)
+    error = only(events(capsys.readouterr().out), "error")
+    assert "climb 4000" in error["message"]
+
+
+def test_a_busy_port_is_an_error_event_and_still_exits(tmp_path, capsys):
+    occupant = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupant.bind(("127.0.0.1", 0))
+    occupant.listen()
+    port = occupant.getsockname()[1]
+    brief = tmp_path / "brief.csv"
+    brief.write_text("instruction,heading,altitude,airspeed,vertical_speed\nhold,270,3000,100,0\n")
+
+    with pytest.raises(SystemExit):
+        main(["--brief", str(brief), "--port", str(port), "--csv", str(tmp_path / "live.csv"),
+              "--json"])
+    occupant.close()
+
+    error = only(events(capsys.readouterr().out), "error")
+    assert f"Port {port}" in error["message"]
+
+
+def test_the_relay_connecting_and_leaving_are_events(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+    seen: list[dict] = []
+
+    def wait_for(predicate) -> None:
+        deadline = time.monotonic() + 5
+        while not any(predicate(e) for e in seen):
+            assert time.monotonic() < deadline, kinds(seen)
+            time.sleep(0.02)
+            seen.extend(events(capsys.readouterr().out))
+
+    def connect_and_leave() -> str:
+        """Connect as the relay's mirror does, then disconnect, before typing q."""
+        seen.extend(events(capsys.readouterr().out))
+        port = only(seen, "started")["port"]
+        relay = socket.create_connection(("127.0.0.1", port))
+        wait_for(lambda e: e["event"] == "relay" and e["state"] == "connected")
+        relay.close()
+        wait_for(lambda e: e["event"] == "relay" and e["state"] == "disconnected")
+        return "q"
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", [connect_and_leave], "--json")
+
+    seen.extend(events(capsys.readouterr().out))
+    assert [e["state"] for e in seen if e["event"] == "relay"] == ["connected", "disconnected"]
+    connected = next(e for e in seen if e["event"] == "relay")
+    assert connected["address"].startswith("127.0.0.1:")
+    assert kinds(seen)[-1] == "stopped"
+
+
+def test_without_json_the_console_reads_as_before(tmp_path, monkeypatch, capsys):
+    brief_path, csv_path = flown_halfway(tmp_path)
+
+    run_live_groups(monkeypatch, brief_path, csv_path, "f2", ["", "q"])
+
+    out = capsys.readouterr().out
+    assert not any(line.startswith("{") for line in out.splitlines())
+    assert "Fitting 3 groups on 15 synthetic pilots (seed 0)..." in out
+    assert "Pilot p1, flight f2" in out
+    assert "Instruction 1/4 given: hold 270" in out
+    assert "Stopped. 0s scored over 1 instruction(s)." in out
