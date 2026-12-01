@@ -103,7 +103,7 @@ On Windows and Linux the plugin also writes to X-Plane's `Log.txt` (in the X-Pla
 - Every sample it sends, from the flight loop or the window's `Send Packet` button, adds a `[PDS PLUGIN] Send ->` line.
 - If the window does not appear, search for `[PDS PLUGIN] Window placed at` and compare it with the `[PDS PLUGIN] Monitor ... (global)` lines after it, which use the same coordinates. X-Plane lists only the monitors it runs full-screen on there, so in windowed mode there are none. The `(OS)` lines list every monitor, in the operating system's own pixels.
 
-baton retries the relay connection about 20 times across roughly 90 seconds, then gives up permanently. If the relay was not running during that window, disable and re-enable the plugin in X-Plane. Starting the relay afterwards will not recover the connection on its own.
+baton keeps looking for the relay for as long as the plugin is enabled, retrying every 5 seconds once it has backed off from 0.5 seconds, so the relay can be started before or after X-Plane. It also starts looking again if the connection to the relay is lost or the handshake fails. Disabling the plugin while it is still looking returns at once. Note that a relay that was already connected to a plugin does not yet accept a reconnecting plugin (#255), so after the plugin has gone, use `Disconnect IPC`, then `Connect IPC`.
 
 ## 2. Relay
 
@@ -260,10 +260,10 @@ In the relay's window:
 | Symptom | Cause | What to do |
 |---|---|---|
 | `Connect TCP` fails and the status stays `false` | Nothing is listening at that address, or the address is wrong | Read the reason in the error banner and the event log, fix the address, then press `Connect TCP` again. `Disconnect TCP` first is no longer needed |
-| `:( No Baton Connection` | The plugin is not loaded or not enabled | Check `baton_debug.log` in your temp folder (`%TEMP%` on Windows). Every connection attempt is logged there |
+| `:( No Baton Connection` | The plugin is not loaded or not enabled | Check `baton_debug.log` in your temp folder (`%TEMP%` on Windows). Every connection attempt is logged there, but not every sample: once connected it logs a "Sent N samples" line every 5 seconds, and with no connection it logs one "dropping samples" line. Each start of the plugin keeps the previous log as `baton_debug.old.log` |
 | `:) Baton Connected!` but no data reaches the relay | An old plugin build is installed. Before #274 the plugin sent only while its window was drawn | On Windows or Linux, search X-Plane's `Log.txt` for `[PDS PLUGIN] Send ->`. If there are none, close X-Plane, rebuild the plugin and copy the new `PilotDataSync.xpl` over the installed one |
 | The relay runs but never picks up the plugin | The socket is already in use. A second relay instance, or a stale `baton.sock`. The relay logs this once, then gives up silently. | `Disconnect IPC`, then `Connect IPC`. Or restart the relay |
-| The plugin never connects, even after the relay is started | baton gave up after roughly 90 seconds of retries and does not re-arm | Disable and re-enable the plugin in X-Plane |
+| The plugin never connects, even after the relay is started | The relay is not accepting the connection. A relay that was already connected to a plugin does not accept a reconnecting one yet (#255), or the socket is in use (see the row above) | baton keeps retrying until the plugin is disabled, so there is no need to restart X-Plane. `Disconnect IPC`, then `Connect IPC`, or restart the relay. Failed attempts show in `baton_debug.log` for the first few tries, then about once a minute |
 | `meson setup` fails while downloading subprojects | The X-Plane SDK and GoogleTest are fetched over the network | Check connectivity or proxy settings, then re-run `meson setup build` |
 | The baton build fails with `FileNotFoundError` from `shutil.copyfile` | `script.py` could not find the files cargo was expected to produce | Check the cargo output above the error. On Windows, confirm the target is installed with `rustup target add x86_64-pc-windows-gnu` |
 
