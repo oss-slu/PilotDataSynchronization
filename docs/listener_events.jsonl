@@ -1,0 +1,15 @@
+{"event": "fitting", "v": 1, "k": 3, "cohort_pilots": 15, "seed": 0}
+{"event": "cohort", "v": 1, "agreement": 0.7920792079207921, "description": "  group 0 (6 pilots): altitude std 39.8 |bias| 50.4 ft, heading std 2.9 |bias| 4.6 deg, vertical_speed std 193.6 |bias| 137.8 ft/min, airspeed std 2.4 |bias| 3.4 kts"}
+{"event": "started", "v": 1, "host": "127.0.0.1", "port": 5001, "pilot_id": "P004", "flight_id": "P004-20261201-100000", "csv": "data\\live_flight_data.csv", "instructions_csv": "data\\live_flight_data_instructions.csv", "total": 4, "next": "Fly heading 270, maintain 3000 feet, 100 knots", "unnamed_pilot": false}
+{"event": "resumed", "v": 1, "given": 2, "total": 4, "text": "Turn right heading 360", "next": "Turn right heading 090", "settling": {"heading": 20}}
+{"event": "relay", "v": 1, "state": "connected", "address": "127.0.0.1:51863"}
+{"event": "relay", "v": 1, "state": "failed", "message": "'utf-8' codec can't decode byte 0xff in position 0: invalid start byte"}
+{"event": "relay", "v": 1, "state": "disconnected"}
+{"event": "status", "v": 1, "at": "2026-12-01T10:00:00.000000-06:00", "state": "waiting", "given": 0, "total": 4}
+{"event": "status", "v": 1, "at": "2026-12-01T10:00:05.000000-06:00", "state": "nothing_scored", "given": 1, "total": 4, "settling": ["altitude", "heading", "vertical_speed", "airspeed"], "settling_all": true, "scored_seconds": 0.0, "min_scored": 60.0, "provisional": true, "group": null, "features": {}}
+{"event": "status", "v": 1, "at": "2026-12-01T10:01:00.000000-06:00", "state": "scoring", "given": 2, "total": 4, "settling": ["heading"], "settling_all": false, "scored_seconds": 0.0, "min_scored": 60.0, "provisional": true, "group": null, "features": {"altitude": {"std": 21.4, "abs_bias": 30.2}, "heading": {"std": null, "abs_bias": null}, "vertical_speed": {"std": 80.1, "abs_bias": 60.0}, "airspeed": {"std": 1.9, "abs_bias": 2.5}}}
+{"event": "status", "v": 1, "at": "2026-12-01T10:03:00.000000-06:00", "state": "scoring", "given": 2, "total": 4, "settling": [], "settling_all": false, "scored_seconds": 92.5, "min_scored": 60.0, "provisional": false, "group": 1, "features": {"altitude": {"std": 21.4, "abs_bias": 30.2}, "heading": {"std": 1.1, "abs_bias": 1.6}, "vertical_speed": {"std": 80.1, "abs_bias": 60.0}, "airspeed": {"std": 1.9, "abs_bias": 2.5}}}
+{"event": "instruction", "v": 1, "given": 4, "total": 4, "text": "Turn right heading 180", "next": null, "settling": {"heading": 30}}
+{"event": "exhausted", "v": 1}
+{"event": "stopped", "v": 1, "scored_seconds": 92.5, "given": 4}
+{"event": "error", "v": 1, "message": "Port 5001 on 127.0.0.1 is in use (Only one usage of each socket address (protocol/network address/socket) is normally permitted). Is data_logger or another live_groups still running? Stop it, or pass --port and point the relay's mirror there."}

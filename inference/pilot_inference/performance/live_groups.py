@@ -14,6 +14,9 @@ Usage (from inference/, after uv sync):
 Press Enter as each instruction is spoken, and type q then Enter to stop.
 Started again with the same --flight-id, it carries on that flight's brief from
 the last instruction logged for it.
+
+With --json, stdout carries one JSON event per line and nothing else, for the
+relay that runs this (docs/adr/0005); the console text is unchanged without it.
 """
 
 from __future__ import annotations
@@ -39,6 +42,7 @@ from pilot_inference.capture.data_logger import (
     parse_packet,
 )
 from pilot_inference.console import commands
+from pilot_inference.events import emit
 from pilot_inference.paths import DATA_DIR
 from pilot_inference.performance.clustering import (
     FEATURE_COLUMNS,
@@ -130,9 +134,10 @@ class RelayListener:
     A reconnect continues the same flight, as a restarted recording does.
     """
 
-    def __init__(self, server: socket.socket, samples: queue.Queue):
+    def __init__(self, server: socket.socket, samples: queue.Queue, reporter=None):
         self._server = server
         self._samples = samples
+        self._reporter = reporter or ConsoleReporter()
         self._lock = threading.Lock()
         self._conn: socket.socket | None = None
         self._closed = False
@@ -180,7 +185,7 @@ class RelayListener:
                     conn.close()
                     return
                 self._conn = conn
-            print(f"Relay connected from {addr[0]}:{addr[1]}")
+            self._reporter.relay("connected", address=f"{addr[0]}:{addr[1]}")
             try:
                 read_relay(conn, self._samples)
             except ConnectionError:
@@ -190,12 +195,12 @@ class RelayListener:
                 # listener: the mirror never reconnects by itself (docs/adr/0003),
                 # so the next Connect mirror must still find someone listening.
                 if not self._closed:
-                    print(f"Relay connection failed: {error}")
+                    self._reporter.relay("failed", message=str(error))
             with self._lock:
                 self._conn = None
                 if self._closed:
                     return
-            print("Relay disconnected. Press Connect mirror again to resume.")
+            self._reporter.relay("disconnected")
 
 
 def _cell(value) -> str:
@@ -261,35 +266,223 @@ def describe_groups(reference: CohortGroups) -> str:
     return "\n".join(lines)
 
 
-def status_line(
+def status_payload(
     flight: LiveFlight, reference: CohortGroups, min_scored: float, at: datetime
-) -> str:
-    """One console line: where the brief is, how much is scored, and the group if there is one."""
+) -> dict:
+    """
+    Everything a status line says, as data. `status_line` formats it and `--json`
+    sends it as it is, so the console and the relay's window cannot drift apart.
+
+    `state` is `waiting` before the first instruction, `nothing_scored` while
+    no sample counts yet, and `scoring` once there are features. `group` stays
+    None until enough time is scored and every feature exists; `provisional`
+    says so. A feature not yet computed is NaN here and null once encoded.
+    """
     if flight.current is None:
-        return "Waiting for the first instruction. Press Enter as you give it."
-    progress = f"instruction {flight.given}/{len(flight.brief)}"
-    settling = flight.settling(at)
-    if len(settling) == len(METRICS):
-        progress += " (settling)"
-    elif settling:
-        progress += f" (settling {', '.join(settling)})"
-    scored = f"scored {flight.scored_seconds:.0f}s"
+        return {"state": "waiting", "given": 0, "total": len(flight.brief)}
+    settling = list(flight.settling(at))
+    payload = {
+        "state": "nothing_scored",
+        "given": flight.given,
+        "total": len(flight.brief),
+        "settling": settling,
+        "settling_all": len(settling) == len(METRICS),
+        "scored_seconds": flight.scored_seconds,
+        "min_scored": min_scored,
+        "provisional": True,
+        "group": None,
+        "features": {},
+    }
     with warnings.catch_warnings():
-        # A metric with nothing scored yet warns; the line already says so.
+        # A metric with nothing scored yet warns; the payload already says so.
         warnings.simplefilter("ignore", UserWarning)
         pilots = flight.pilot_features()
     if pilots is None:
-        return f"{progress}, nothing scored yet"
-    features = ", ".join(
-        f"{metric} std {pilots[f'{metric}_std'].iloc[0]:.1f} "
-        f"|bias| {pilots[f'{metric}_abs_bias'].iloc[0]:.1f}"
+        return payload
+    payload["state"] = "scoring"
+    payload["features"] = {
+        metric: {
+            "std": float(pilots[f"{metric}_std"].iloc[0]),
+            "abs_bias": float(pilots[f"{metric}_abs_bias"].iloc[0]),
+        }
         for metric in METRICS
+    }
+    if flight.scored_seconds >= min_scored and not pilots[FEATURE_COLUMNS].isna().to_numpy().any():
+        payload["provisional"] = False
+        payload["group"] = int(reference.assign(pilots)["group"].iloc[0])
+    return payload
+
+
+def format_status(payload: dict) -> str:
+    """One console line: where the brief is, how much is scored, and the group if there is one."""
+    if payload["state"] == "waiting":
+        return "Waiting for the first instruction. Press Enter as you give it."
+    progress = f"instruction {payload['given']}/{payload['total']}"
+    if payload["settling_all"]:
+        progress += " (settling)"
+    elif payload["settling"]:
+        progress += f" (settling {', '.join(payload['settling'])})"
+    if payload["state"] == "nothing_scored":
+        return f"{progress}, nothing scored yet"
+    scored = f"scored {payload['scored_seconds']:.0f}s"
+    features = ", ".join(
+        f"{metric} std {values['std']:.1f} |bias| {values['abs_bias']:.1f}"
+        for metric, values in payload["features"].items()
     )
-    if flight.scored_seconds < min_scored or pilots[FEATURE_COLUMNS].isna().to_numpy().any():
-        group = f"provisional, {min_scored:.0f}s scored needed for a group"
+    if payload["provisional"]:
+        group = f"provisional, {payload['min_scored']:.0f}s scored needed for a group"
     else:
-        group = f"group {reference.assign(pilots)['group'].iloc[0]}"
+        group = f"group {payload['group']}"
     return f"{progress}, {scored}, {group} | {features}"
+
+
+def status_line(
+    flight: LiveFlight, reference: CohortGroups, min_scored: float, at: datetime
+) -> str:
+    return format_status(status_payload(flight, reference, min_scored, at))
+
+
+def _whole_seconds(settling: dict[str, float]) -> dict[str, int]:
+    return {metric: math.ceil(seconds) for metric, seconds in settling.items()}
+
+
+class ConsoleReporter:
+    """What the listener says to someone at a terminal."""
+
+    def fitting(self, *, k, pilots, seed):
+        print(f"Fitting {k} groups on {pilots} synthetic pilots (seed {seed})...")
+
+    def cohort(self, *, reference, agreement):
+        print("Performance groups of the synthetic reference cohort (a demonstration, not a measurement):")
+        print(describe_groups(reference))
+        print(f"  agreement with the synthetic pilots' hidden tiers (adjusted Rand): {agreement:.2f}")
+
+    def started(
+        self, *, host, port, pilot_id, flight_id, csv, instructions_csv, brief, next_text,
+        unnamed, resuming,
+    ):
+        print(f"Listening for the relay on {host}:{port}")
+        print(f"Pilot {pilot_id}, flight {flight_id}")
+        print(f"Writing samples to {csv} and instructions to {instructions_csv}")
+        if unnamed:
+            print("Pass --pilot-id to label these rows, or they cannot be grouped per pilot.")
+        print(f"Brief: {len(brief)} instruction(s).")
+        print("Press Enter as you give each one, q then Enter to stop.")
+        # A resumed flight says where it carries on first, then what is next.
+        if not resuming:
+            self._next(next_text)
+
+    def resumed(self, *, flight_id, given, total, text, settling, next_text):
+        print(f"Resuming flight {flight_id} after instruction {given}/{total}: {text}")
+        self._settling(settling)
+        self._next(next_text)
+
+    def relay(self, state, *, address="", message=""):
+        if state == "connected":
+            print(f"Relay connected from {address}")
+        elif state == "failed":
+            print(f"Relay connection failed: {message}")
+        else:
+            print("Relay disconnected. Press Connect mirror again to resume.")
+
+    def status(self, payload, at):
+        print(f"[{at.astimezone():%H:%M:%S}] {format_status(payload)}")
+
+    def instruction(self, *, given, total, text, settling, next_text):
+        print(f"Instruction {given}/{total} given: {text}")
+        if not settling:
+            print("  no target changed, so nothing settles")
+        self._settling(settling)
+        self._next(next_text)
+
+    def exhausted(self):
+        print("No instructions left in the brief. The last one stays in force; q to stop.")
+
+    def stopped(self, *, scored_seconds, given):
+        print(f"Stopped. {scored_seconds:.0f}s scored over {given} instruction(s).")
+
+    def error(self, message):
+        # SystemExit prints its own message here.
+        pass
+
+    @staticmethod
+    def _settling(settling):
+        # Group by whole seconds left, since an earlier window may still be running.
+        left = _whole_seconds(settling)
+        for seconds in sorted(set(left.values()), reverse=True):
+            names = ", ".join(m for m, value in left.items() if value == seconds)
+            print(f"  {names} scored again in {seconds}s")
+
+    @staticmethod
+    def _next(next_text):
+        if next_text is not None:
+            print(f"  next: {next_text}")
+
+
+class JsonReporter:
+    """The same events as JSON lines for the relay (docs/adr/0005)."""
+
+    def fitting(self, *, k, pilots, seed):
+        emit("fitting", k=k, cohort_pilots=pilots, seed=seed)
+
+    def cohort(self, *, reference, agreement):
+        emit("cohort", agreement=agreement, description=describe_groups(reference))
+
+    def started(
+        self, *, host, port, pilot_id, flight_id, csv, instructions_csv, brief, next_text,
+        unnamed, resuming,
+    ):
+        emit(
+            "started",
+            host=host,
+            port=port,
+            pilot_id=pilot_id,
+            flight_id=flight_id,
+            csv=csv,
+            instructions_csv=instructions_csv,
+            total=len(brief),
+            next=next_text,
+            unnamed_pilot=unnamed,
+        )
+
+    def resumed(self, *, flight_id, given, total, text, settling, next_text):
+        # The flight id is already in `started`.
+        emit(
+            "resumed",
+            given=given,
+            total=total,
+            text=text,
+            next=next_text,
+            settling=_whole_seconds(settling),
+        )
+
+    def relay(self, state, *, address="", message=""):
+        fields = {"address": address} if address else {}
+        if message:
+            fields["message"] = message
+        emit("relay", state=state, **fields)
+
+    def status(self, payload, at):
+        emit("status", at=at.astimezone().isoformat(), **payload)
+
+    def instruction(self, *, given, total, text, settling, next_text):
+        emit(
+            "instruction",
+            given=given,
+            total=total,
+            text=text,
+            next=next_text,
+            settling=_whole_seconds(settling),
+        )
+
+    def exhausted(self):
+        emit("exhausted")
+
+    def stopped(self, *, scored_seconds, given):
+        emit("stopped", scored_seconds=scored_seconds, given=given)
+
+    def error(self, message):
+        emit("error", message=message)
 
 
 def print_status(
@@ -299,13 +492,14 @@ def print_status(
     min_scored: float,
     interval: float,
     stop: threading.Event,
+    reporter,
 ) -> None:
     while not stop.wait(interval):
         # Copy under the lock, recompute outside it, so the recorder is never held up.
         with lock:
             snapshot = flight.snapshot()
-        line = status_line(snapshot, reference, min_scored, now())
-        print(f"[{now().astimezone():%H:%M:%S}] {line}")
+        at = now()
+        reporter.status(status_payload(snapshot, reference, min_scored, at), at)
 
 
 def instruction_row(flight: LiveFlight, instruction: Instruction, at: datetime) -> dict:
@@ -364,17 +558,9 @@ def resume(flight: LiveFlight, path: Path) -> None:
                 )
 
 
-def print_settling(settling: dict[str, float]) -> None:
-    # Group by whole seconds left, since an earlier window may still be running.
-    left = {metric: math.ceil(seconds) for metric, seconds in settling.items()}
-    for seconds in sorted(set(left.values()), reverse=True):
-        names = ", ".join(m for m, value in left.items() if value == seconds)
-        print(f"  {names} scored again in {seconds}s")
-
-
-def print_next(flight: LiveFlight) -> None:
-    if flight.given < len(flight.brief):
-        print(f"  next: {flight.brief[flight.given].text}")
+def next_instruction(flight: LiveFlight) -> str | None:
+    """The first instruction not yet given, or None when the brief is used up."""
+    return flight.brief[flight.given].text if flight.given < len(flight.brief) else None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -406,6 +592,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-scored", type=float, default=60.0, help="Scored seconds before naming a group"
     )
     parser.add_argument("--interval", type=float, default=5.0, help="Seconds between status lines")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Write one JSON event per line to stdout instead of console text, for the relay "
+        "(docs/adr/0005)",
+    )
     parser.add_argument("--k", type=int, default=3, help="Number of performance groups")
     parser.add_argument("--seed", type=int, default=0, help="Seed for the synthetic reference cohort")
     parser.add_argument(
@@ -416,25 +608,30 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv=None) -> None:
     args = build_parser().parse_args(argv)
-    brief = load_brief(args.brief)
-    flight = LiveFlight(
-        brief,
-        args.pilot_id,
-        args.flight_id or new_flight_id(),
-        settle=timedelta(seconds=args.settle),
-    )
-    # A generated flight id is new, so only a named one can have been started before.
-    if args.flight_id:
-        resume(flight, instructions_path(args.csv))
-    # Before the cohort fit and the CSVs, so a taken port or the wrong brief
-    # fails at once and leaves nothing behind.
-    server = listen(args.host, args.port)
+    reporter = JsonReporter() if args.json else ConsoleReporter()
+    try:
+        brief = load_brief(args.brief)
+        flight = LiveFlight(
+            brief,
+            args.pilot_id,
+            args.flight_id or new_flight_id(),
+            settle=timedelta(seconds=args.settle),
+        )
+        # A generated flight id is new, so only a named one can have been started before.
+        if args.flight_id:
+            resume(flight, instructions_path(args.csv))
+        # Before the cohort fit and the CSVs, so a taken port or the wrong brief
+        # fails at once and leaves nothing behind.
+        server = listen(args.host, args.port)
+    except SystemExit as refused:
+        # The exit message goes to stderr, and the relay reads stdout.
+        if refused.code not in (0, None):
+            reporter.error(str(refused.code))
+        raise
 
-    print(f"Fitting {args.k} groups on {args.cohort_pilots} synthetic pilots (seed {args.seed})...")
+    reporter.fitting(k=args.k, pilots=args.cohort_pilots, seed=args.seed)
     reference, agreement = reference_cohort(args.cohort_pilots, args.k, args.seed)
-    print("Performance groups of the synthetic reference cohort (a demonstration, not a measurement):")
-    print(describe_groups(reference))
-    print(f"  agreement with the synthetic pilots' hidden tiers (adjusted Rand): {agreement:.2f}")
+    reporter.cohort(reference=reference, agreement=agreement)
 
     samples_log = CsvLog(args.csv, LIVE_CSV_FIELDS)
     instructions_log = CsvLog(instructions_path(args.csv), INSTRUCTION_FIELDS)
@@ -445,33 +642,42 @@ def main(argv=None) -> None:
     recorder = threading.Thread(
         target=record_samples, args=(samples, flight, lock, samples_log), daemon=True
     )
-    listener = RelayListener(server, samples)
+    listener = RelayListener(server, samples, reporter)
     listener.start()
     threads = [
         recorder,
         threading.Thread(
             target=print_status,
-            args=(flight, reference, lock, args.min_scored, args.interval, stop),
+            args=(flight, reference, lock, args.min_scored, args.interval, stop, reporter),
             daemon=True,
         ),
     ]
     for thread in threads:
         thread.start()
 
-    print(f"Listening for the relay on {args.host}:{args.port}")
-    print(f"Pilot {flight.pilot_id}, flight {flight.flight_id}")
-    print(f"Writing samples to {args.csv} and instructions to {instructions_log.path}")
-    if flight.pilot_id == DEFAULT_PILOT_ID:
-        print("Pass --pilot-id to label these rows, or they cannot be grouped per pilot.")
-    print(f"Brief: {len(brief)} instruction(s).")
-    print("Press Enter as you give each one, q then Enter to stop.")
-    if flight.current is not None:
-        print(
-            f"Resuming flight {flight.flight_id} after instruction "
-            f"{flight.given}/{len(brief)}: {flight.current.text}"
+    resuming = flight.current is not None
+    reporter.started(
+        host=args.host,
+        # --port 0 lets the system choose, so report the port it chose.
+        port=listener.port,
+        pilot_id=flight.pilot_id,
+        flight_id=flight.flight_id,
+        csv=args.csv,
+        instructions_csv=instructions_log.path,
+        brief=brief,
+        next_text=next_instruction(flight),
+        unnamed=flight.pilot_id == DEFAULT_PILOT_ID,
+        resuming=resuming,
+    )
+    if resuming:
+        reporter.resumed(
+            flight_id=flight.flight_id,
+            given=flight.given,
+            total=len(brief),
+            text=flight.current.text,
+            settling=flight.settling(now()),
+            next_text=next_instruction(flight),
         )
-        print_settling(flight.settling(now()))
-    print_next(flight)
 
     try:
         for _ in commands():
@@ -482,14 +688,16 @@ def main(argv=None) -> None:
                     row = instruction_row(flight, instruction, at)
                     settling = flight.settling(at)
             if instruction is None:
-                print("No instructions left in the brief. The last one stays in force; q to stop.")
+                reporter.exhausted()
                 continue
             instructions_log.write(row)
-            print(f"Instruction {flight.given}/{len(brief)} given: {instruction.text}")
-            if not settling:
-                print("  no target changed, so nothing settles")
-            print_settling(settling)
-            print_next(flight)
+            reporter.instruction(
+                given=flight.given,
+                total=len(brief),
+                text=instruction.text,
+                settling=settling,
+                next_text=next_instruction(flight),
+            )
     except (EOFError, KeyboardInterrupt):
         pass
     finally:
@@ -502,7 +710,7 @@ def main(argv=None) -> None:
         samples_log.close()
         instructions_log.close()
         with lock:
-            print(f"Stopped. {flight.scored_seconds:.0f}s scored over {flight.given} instruction(s).")
+            reporter.stopped(scored_seconds=flight.scored_seconds, given=flight.given)
 
 
 if __name__ == "__main__":

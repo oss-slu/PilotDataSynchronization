@@ -190,6 +190,11 @@ where we are the instructor:
    `compute_features` afterwards scores the whole flight. A brief whose instructions or targets
    differ from the logged ones is refused.
 
+With `--json`, stdout carries one JSON event per line and nothing else, for the relay that
+runs the sidecar; the console text is unchanged without it. The events are written by
+`pilot_inference/events.py`, and both sides are tested against `docs/listener_events.jsonl`, so
+change that file when an event changes (see `docs/adr/0005`).
+
 The sidecar is used on Windows, the lab machine's OS. It also stops cleanly on Linux and macOS,
 where closing a listening socket alone does not wake a waiting `accept()`, so stopping before a
 relay connects would otherwise hang. That case was checked under WSL; the tests run on Windows.
