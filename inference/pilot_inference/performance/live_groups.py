@@ -698,24 +698,15 @@ def instruction_row(flight: LiveFlight, instruction: Instruction, at: datetime) 
     }
 
 
-def check_header(path: Path, fields: list[str]) -> None:
+def open_log(path: Path, fields: list[str]) -> CsvLog:
     """
-    Exit, before anything is read or written, if `path` exists with other columns
-    than this version writes. Appending would misalign its rows, and resume
-    would not find the columns it reads.
+    A CsvLog on `path`. Exits, naming the file, if it already has other columns,
+    as one written before Callouts (#294) does: appending would misalign its rows.
     """
-    if not path.exists() or path.stat().st_size == 0:
-        return
-    with path.open(newline="", encoding="utf-8") as handle:
-        header = next(csv.reader(handle), [])
-    if header == fields:
-        return
-    missing = [name for name in fields if name not in header]
-    detail = f"is missing column(s) {', '.join(missing)}" if missing else "has other columns"
-    raise SystemExit(
-        f"{path} {detail}: it was written by an earlier version of live_groups. "
-        "Move it aside, or pass a new --csv."
-    )
+    try:
+        return CsvLog(path, fields)
+    except ValueError as mismatch:
+        raise SystemExit(f"{mismatch} Move it aside, or pass a new --csv.") from None
 
 
 def instructions_path(csv_path: Path) -> Path:
@@ -740,8 +731,9 @@ def resume(flight: LiveFlight, path: Path) -> None:
     remedy = "Pass the brief that flight was flown with, or a new --flight-id."
     for row in logged:
         number = flight.given + 1
-        callout = row["callout"] or None
-        if row["off_brief"] == "true":
+        # Rows from before Callouts (#294) lack these columns; the log is refused later.
+        callout = row.get("callout") or None
+        if row.get("off_brief") == "true":
             if row["number"] != str(number):
                 raise SystemExit(
                     f"{path} has instruction {row['number']} of flight {flight.flight_id} "
@@ -1005,8 +997,6 @@ def main(argv=None) -> None:
             args.flight_id or new_flight_id(),
             settle=timedelta(seconds=args.settle),
         )
-        check_header(args.csv, LIVE_CSV_FIELDS)
-        check_header(instructions_path(args.csv), INSTRUCTION_FIELDS)
         # A generated flight id is new, so only a named one can have been started before.
         if args.flight_id:
             resume(flight, instructions_path(args.csv))
@@ -1023,8 +1013,14 @@ def main(argv=None) -> None:
     reference, agreement = reference_cohort(args.cohort_pilots, args.k, args.seed)
     reporter.cohort(reference=reference, agreement=agreement)
 
-    samples_log = CsvLog(args.csv, LIVE_CSV_FIELDS)
-    instructions_log = CsvLog(instructions_path(args.csv), INSTRUCTION_FIELDS)
+    try:
+        # The instructions file first, so refusing it leaves nothing new behind.
+        instructions_log = open_log(instructions_path(args.csv), INSTRUCTION_FIELDS)
+        samples_log = open_log(args.csv, LIVE_CSV_FIELDS)
+    except SystemExit as refused:
+        server.close()
+        reporter.error(str(refused.code))
+        raise
     lock = threading.Lock()
     stop = threading.Event()
     samples: queue.Queue = queue.Queue()
