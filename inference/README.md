@@ -190,6 +190,20 @@ where we are the instructor:
    `compute_features` afterwards scores the whole flight. A brief whose instructions or targets
    differ from the logged ones is refused.
 
+Instead of Enter, the Instructor can type what was said as a Callout (terms in `GLOSSARY.md`):
+`callout turn right heading three six zero` (an ISO time may follow `callout` when it was spoken
+earlier; without one it is now). The sidecar reads the heading, altitude and airspeed in it and
+says whether they match the Brief's next instruction. `confirm` gives the instruction, timed when
+it was spoken, with its settle window from then; a Callout that does not match is an Off-Brief
+Instruction, which takes the next Brief step's place (never as a flight's first instruction).
+`dismiss` changes nothing, and a Callout naming no target proposes nothing. `hold` keeps samples
+from being scored or written until `confirm`, `dismiss`, Enter, or `--hold-limit` seconds (60) have
+passed, so they are scored against the right instruction. A Callout confirmed after its hold ran out
+cannot correct the samples already scored, so those stay judged against the earlier instruction.
+Every instruction, proposal, dismissal and hold is also written in words to stderr, which the relay
+keeps in the Flight's `.log`. The instructions CSV gains `callout` and
+`off_brief` columns; one from before #294 has a different header, so move it aside.
+
 The relay window runs this sidecar itself in Live groups mode (see the root README), writing
 `data/live_flights/<flight id>.csv` per Flight; the steps above are for running it by hand.
 

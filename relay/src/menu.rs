@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use iced::Task;
 
-use crate::events::{ListenerEvent, MapPilot, MapPoint, Status, PROTOCOL_VERSION};
+use crate::events::{ListenerEvent, MapPilot, MapPoint, Proposal, Status, PROTOCOL_VERSION};
 use crate::launch::{
     self, Launcher, ProcessLauncher, ProcessState, RunningProcess, SampleCounter, Sidecar,
 };
@@ -159,12 +159,18 @@ pub(crate) struct LivePanel {
     pub exhausted: bool,
     /// The last thing the sidecar called an error.
     pub last_error: Option<String>,
+    /// The Proposed Instruction waiting to be confirmed or dismissed. Only the
+    /// latest waits.
+    pub proposal: Option<Proposal>,
+    /// The last Callout that named no Target, until the next proposal.
+    pub not_understood: Option<String>,
 }
 
 impl LivePanel {
     /// Take in one event. The return is a line for the event log, when the
     /// event is worth one.
     fn apply(&mut self, event: ListenerEvent) -> Option<String> {
+        let is_instruction = matches!(event, ListenerEvent::Instruction { .. });
         match event {
             ListenerEvent::Fitting { k, cohort_pilots } => {
                 self.fitted = Some((k, cohort_pilots));
@@ -194,6 +200,7 @@ impl LivePanel {
                 next,
                 settling,
                 targets,
+                ..
             } => {
                 self.given = given;
                 self.total = total;
@@ -201,6 +208,19 @@ impl LivePanel {
                 self.next = next;
                 self.settling = settling;
                 self.targets = targets;
+                if is_instruction {
+                    // Given, so the proposal is done with.
+                    self.proposal = None;
+                }
+            }
+            ListenerEvent::Proposed(proposal) => {
+                self.not_understood = None;
+                self.proposal = Some(proposal);
+            }
+            ListenerEvent::NotUnderstood { callout } => {
+                // The newest Callout replaces the waiting one, even when it names nothing.
+                self.proposal = None;
+                self.not_understood = Some(callout);
             }
             ListenerEvent::Relay {
                 state,
@@ -297,6 +317,11 @@ pub(crate) struct Menu {
     pub picked_brief: Option<String>,
     pub capture: Option<FlightCapture>,
     pub live: Option<LiveGroupsFlight>,
+    /// The Callout being typed in the Live groups panel.
+    pub callout_field: String,
+    /// When its first keystroke came: the moment it counts as spoken. `None`
+    /// while the box is blank.
+    pub callout_started: Option<chrono::DateTime<chrono::Local>>,
     pub merge: Option<RunningMerge>,
     /// How long a sidecar is given to exit after Stop before it is killed.
     pub stop_grace: Duration,
@@ -420,6 +445,8 @@ impl Default for Menu {
             picked_brief: None,
             capture: None,
             live: None,
+            callout_field: String::new(),
+            callout_started: None,
             merge: None,
             stop_grace: STOP_GRACE,
             error: None,
@@ -453,6 +480,11 @@ pub(crate) enum MenuMessage {
     StartFlight,
     StopFlight,
     GiveInstruction,
+    // Live groups panel: Callouts (#294)
+    CalloutChanged(String),
+    SubmitCallout,
+    ConfirmProposal,
+    DismissProposal,
 }
 
 pub(crate) fn update(state: &mut State, message: MenuMessage) -> Task<Message> {
@@ -531,6 +563,10 @@ pub(crate) fn update(state: &mut State, message: MenuMessage) -> Task<Message> {
             }
         }
         MenuMessage::GiveInstruction => give_instruction(state),
+        MenuMessage::CalloutChanged(text) => callout_changed(state, text),
+        MenuMessage::SubmitCallout => submit_callout(state),
+        MenuMessage::ConfirmProposal => confirm_proposal(state),
+        MenuMessage::DismissProposal => dismiss_proposal(state),
         MenuMessage::MergeFlights => {
             if menu.merge.is_none() {
                 menu.error = start_merge(menu).err();
@@ -676,6 +712,8 @@ fn start_live_groups(state: &mut State) -> Result<(), String> {
         return Err(format!("Could not record the Flight: {e:#}"));
     }
 
+    state.menu.callout_field.clear();
+    state.menu.callout_started = None;
     state.menu.live = Some(LiveGroupsFlight {
         flight_id: flight_id.clone(),
         csv: csv.clone(),
@@ -815,6 +853,82 @@ fn give_instruction(state: &mut State) {
     if let Err(e) = live.sidecar.send("") {
         state.menu.error = Some(format!("Could not send the Instruction to the sidecar: {e}"));
     }
+}
+
+/// The sidecar of a Live groups Flight that is running, not stopping.
+fn live_sidecar(state: &mut State) -> Option<&mut LiveGroupsFlight> {
+    state.menu.live.as_mut().filter(|live| !live.stopping())
+}
+
+/// Send the sidecar one stdin line, showing the problem if it cannot be sent.
+fn send_to_sidecar(state: &mut State, line: &str) {
+    let Some(live) = live_sidecar(state) else {
+        return;
+    };
+    if let Err(e) = live.sidecar.send(line) {
+        state.menu.error = Some(format!("Could not send `{line}` to the sidecar: {e}"));
+    }
+}
+
+/// The Callout box was edited. Its first keystroke is when the Callout counts
+/// as spoken: the sidecar is told to `hold` the Samples then. Clearing the box
+/// again without submitting abandons the Callout.
+fn callout_changed(state: &mut State, text: String) {
+    if live_sidecar(state).is_none() {
+        return;
+    }
+    let was_blank = state.menu.callout_field.trim().is_empty();
+    let is_blank = text.trim().is_empty();
+    state.menu.callout_field = text;
+    if was_blank && !is_blank {
+        state.menu.callout_started = Some(chrono::Local::now());
+        send_to_sidecar(state, "hold");
+    } else if !was_blank && is_blank {
+        state.menu.callout_started = None;
+        if let Some(live) = live_sidecar(state) {
+            live.panel.proposal = None;
+        }
+        send_to_sidecar(state, "dismiss");
+    }
+}
+
+/// Send the typed Callout with the time of its first keystroke. The sidecar
+/// ends the hold itself once it has answered, so no `dismiss` goes with it.
+fn submit_callout(state: &mut State) {
+    if live_sidecar(state).is_none() {
+        return;
+    }
+    let text = state.menu.callout_field.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let started = state
+        .menu
+        .callout_started
+        .take()
+        .unwrap_or_else(chrono::Local::now);
+    state.menu.callout_field.clear();
+    let time = started.to_rfc3339_opts(chrono::SecondsFormat::Millis, false);
+    send_to_sidecar(state, &format!("callout {time} {text}"));
+}
+
+/// Give the Proposed Instruction, if there is one the Brief allows.
+fn confirm_proposal(state: &mut State) {
+    let confirmable = live_sidecar(state)
+        .and_then(|live| live.panel.proposal.as_ref())
+        .is_some_and(|proposal| proposal.can_confirm);
+    if confirmable {
+        send_to_sidecar(state, "confirm");
+    }
+}
+
+/// Drop the Proposed Instruction: nothing changes and the Brief stays put.
+fn dismiss_proposal(state: &mut State) {
+    let Some(live) = live_sidecar(state) else {
+        return;
+    };
+    live.panel.proposal = None;
+    send_to_sidecar(state, "dismiss");
 }
 
 /// Ask the sidecar to stop. It writes its files and exits by itself, and
@@ -993,6 +1107,8 @@ fn sidecar_exited(state: &mut State, code: Option<i32>) {
 /// main window. `logged` goes to the event log, `error` to the window.
 fn end_live_groups(state: &mut State, logged: String, error: Option<String>) {
     state.menu.live = None;
+    state.menu.callout_field.clear();
+    state.menu.callout_started = None;
     release_mirror(state);
     state.log_event(logged);
     state.menu.go_to(Screen::Main);
@@ -1911,6 +2027,8 @@ mod tests {
                     next: Some("descend 3000".into()),
                     settling: BTreeMap::new(),
                     targets: targets.clone(),
+                    callout: None,
+                    off_brief: false,
                 },
                 ListenerEvent::Status(Status {
                     state: "scoring".into(),
@@ -2052,5 +2170,267 @@ mod tests {
         assert_eq!(launched_count(&launcher), 1);
         assert_eq!(sidecar_count(&launcher), 0);
         assert!(state.menu.live.is_none());
+    }
+
+    // --- Callouts (#294) -------------------------------------------------------
+    //
+    // The Instructor types a Callout into the panel. Its first keystroke is when
+    // it started being spoken: the relay sends `hold` then, so the sidecar keeps
+    // Samples unscored until the Callout is confirmed or dismissed, and sends the
+    // Callout with that time. Terms: GLOSSARY.md.
+
+    use crate::events::Proposal;
+
+    fn sent(launcher: &FakeLauncher) -> Vec<String> {
+        sidecar(launcher, 0).lock().unwrap().sent.clone()
+    }
+
+    fn live_flight(inference: &Path, launcher: &FakeLauncher) -> State {
+        let mut state = at_main_with_briefs(inference, launcher);
+        start_live(&mut state, "F1", "turns");
+        state
+    }
+
+    fn climb_proposal(can_confirm: bool) -> Proposal {
+        Proposal {
+            callout: "climb and maintain four thousand".into(),
+            at: "2026-12-01T10:02:00.000-06:00".into(),
+            targets: [("altitude".to_string(), 4000.0)].into(),
+            matches: true,
+            text: "Climb and maintain 4000".into(),
+            can_confirm,
+            next: Some("Turn right heading 360".into()),
+        }
+    }
+
+    #[test]
+    fn the_first_keystroke_of_a_callout_holds_the_samples() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+
+        send(&mut state, MenuMessage::CalloutChanged("c".into()));
+        send(&mut state, MenuMessage::CalloutChanged("cl".into()));
+        send(&mut state, MenuMessage::CalloutChanged("climb".into()));
+
+        assert_eq!(sent(&launcher), vec!["hold"]);
+        assert_eq!(state.menu.callout_field, "climb");
+    }
+
+    #[test]
+    fn a_submitted_callout_is_sent_with_the_time_typing_began() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+
+        let before = chrono::Local::now();
+        send(&mut state, MenuMessage::CalloutChanged("c".into()));
+        let first_keystroke_done = chrono::Local::now();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        send(
+            &mut state,
+            MenuMessage::CalloutChanged("climb and maintain four thousand".into()),
+        );
+        send(&mut state, MenuMessage::SubmitCallout);
+
+        let lines = sent(&launcher);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        let (time, callout) = lines[1]
+            .strip_prefix("callout ")
+            .and_then(|rest| rest.split_once(' '))
+            .unwrap_or_else(|| panic!("not a callout line: {:?}", lines[1]));
+        assert_eq!(callout, "climb and maintain four thousand");
+        let time = chrono::DateTime::parse_from_rfc3339(time).expect("an RFC 3339 time");
+        // Stamped at the first keystroke, not 200 ms later at submit.
+        assert!(time >= before - chrono::Duration::milliseconds(1), "{time} < {before}");
+        assert!(time <= first_keystroke_done, "{time} > {first_keystroke_done}");
+        assert_eq!(state.menu.callout_field, "", "the box is ready for the next one");
+    }
+
+    #[test]
+    fn the_next_callout_is_timed_from_its_own_first_keystroke() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+        send(&mut state, MenuMessage::CalloutChanged("roger".into()));
+        send(&mut state, MenuMessage::SubmitCallout);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+
+        let before = chrono::Local::now();
+        send(&mut state, MenuMessage::CalloutChanged("t".into()));
+        send(&mut state, MenuMessage::SubmitCallout);
+
+        let lines = sent(&launcher);
+        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines[2], "hold");
+        let time = lines[3].split(' ').nth(1).unwrap();
+        let time = chrono::DateTime::parse_from_rfc3339(time).unwrap();
+        assert!(time >= before - chrono::Duration::milliseconds(1));
+    }
+
+    #[test]
+    fn clearing_the_box_without_submitting_dismisses_the_callout() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+
+        send(&mut state, MenuMessage::CalloutChanged("c".into()));
+        send(&mut state, MenuMessage::CalloutChanged(String::new()));
+
+        assert_eq!(sent(&launcher), vec!["hold", "dismiss"]);
+    }
+
+    #[test]
+    fn submitting_an_empty_box_sends_nothing() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+
+        send(&mut state, MenuMessage::SubmitCallout);
+        send(&mut state, MenuMessage::CalloutChanged("   ".into()));
+        send(&mut state, MenuMessage::SubmitCallout);
+
+        let lines = sent(&launcher);
+        assert!(lines.iter().all(|l| !l.starts_with("callout")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_proposal_is_shown_and_confirm_sends_confirm() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Proposed(climb_proposal(true))],
+        );
+        assert_eq!(
+            state.menu.live.as_ref().unwrap().panel.proposal,
+            Some(climb_proposal(true))
+        );
+
+        send(&mut state, MenuMessage::ConfirmProposal);
+        assert_eq!(sent(&launcher), vec!["confirm"]);
+
+        // The sidecar answers with the Instruction it gave; the proposal is done.
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Instruction {
+                given: 2,
+                total: 4,
+                text: "Climb and maintain 4000".into(),
+                next: Some("Turn right heading 360".into()),
+                settling: BTreeMap::new(),
+                targets: [("altitude".to_string(), 4000.0)].into(),
+                callout: Some("climb and maintain four thousand".into()),
+                off_brief: false,
+            }],
+        );
+        let panel = &state.menu.live.as_ref().unwrap().panel;
+        assert_eq!(panel.proposal, None);
+        assert_eq!(panel.instruction.as_deref(), Some("Climb and maintain 4000"));
+    }
+
+    #[test]
+    fn dismiss_sends_dismiss_and_clears_the_proposal() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Proposed(climb_proposal(true))],
+        );
+
+        send(&mut state, MenuMessage::DismissProposal);
+
+        assert_eq!(sent(&launcher), vec!["dismiss"]);
+        assert_eq!(state.menu.live.as_ref().unwrap().panel.proposal, None);
+    }
+
+    #[test]
+    fn a_proposal_that_cannot_be_confirmed_is_not_confirmed() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Proposed(climb_proposal(false))],
+        );
+
+        send(&mut state, MenuMessage::ConfirmProposal);
+
+        assert_eq!(sent(&launcher), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_callout_not_understood_is_shown_until_the_next_proposal() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::NotUnderstood {
+                callout: "roger".into(),
+            }],
+        );
+        assert_eq!(
+            state.menu.live.as_ref().unwrap().panel.not_understood.as_deref(),
+            Some("roger")
+        );
+
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Proposed(climb_proposal(true))],
+        );
+        assert_eq!(state.menu.live.as_ref().unwrap().panel.not_understood, None);
+    }
+
+    #[test]
+    fn clearing_the_box_also_clears_the_proposal_it_dismissed() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Proposed(climb_proposal(true))],
+        );
+
+        send(&mut state, MenuMessage::CalloutChanged("t".into()));
+        send(&mut state, MenuMessage::CalloutChanged(String::new()));
+
+        // The sidecar drops it on `dismiss`, so the window must not offer to confirm it.
+        assert_eq!(sent(&launcher), vec!["hold", "dismiss"]);
+        assert_eq!(state.menu.live.as_ref().unwrap().panel.proposal, None);
+    }
+
+    #[test]
+    fn a_callout_not_understood_drops_the_proposal_the_sidecar_dropped() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = live_flight(&inference, &launcher);
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Proposed(climb_proposal(true))],
+        );
+
+        // The newest Callout replaces the waiting one even when it names nothing.
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::NotUnderstood {
+                callout: "roger".into(),
+            }],
+        );
+
+        assert_eq!(state.menu.live.as_ref().unwrap().panel.proposal, None);
     }
 }

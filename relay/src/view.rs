@@ -11,7 +11,7 @@ use iced::widget::{
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 use iced_aw::{helpers::card, style};
 
-use crate::events::{MapPilot, MapPoint};
+use crate::events::{MapPilot, MapPoint, Proposal};
 use crate::menu::{FlightCapture, LiveGroupsFlight, Menu, MenuMessage, Screen};
 use crate::pilots::FlightMode;
 use crate::state::{IMOTIONS_ADDR_HINT, MIRROR_ADDR_HINT};
@@ -656,6 +656,64 @@ fn scoring_lines(live: &LiveGroupsFlight) -> Vec<UIElement<'_>> {
     ]
 }
 
+/// The Callout box, the Proposed Instruction waiting on it, and the note for a
+/// Callout that named no Target.
+fn callout_lines<'a>(state: &'a State, live: &'a LiveGroupsFlight) -> Vec<UIElement<'a>> {
+    let mut input = text_input("e.g. climb and maintain four thousand", &state.menu.callout_field);
+    if !live.stopping() {
+        input = input
+            .on_input(|value| Message::Menu(MenuMessage::CalloutChanged(value)))
+            .on_submit(Message::Menu(MenuMessage::SubmitCallout));
+    }
+    let mut lines: Vec<UIElement<'a>> = vec![column![text("Callout").size(14), input]
+        .spacing(2)
+        .into()];
+    if let Some(proposal) = &live.panel.proposal {
+        lines.push(proposal_card(proposal, live.stopping()));
+    }
+    if let Some(callout) = &live.panel.not_understood {
+        lines.push(text(format!("Not understood: \"{callout}\"")).into());
+    }
+    lines
+}
+
+/// The Proposed Instruction: what was said, what was read from it, whether it
+/// matches the Brief, and the choice to give it or drop it.
+fn proposal_card(proposal: &Proposal, stopping: bool) -> UIElement<'_> {
+    let brief = if proposal.matches {
+        format!("Matches the Brief: {}", proposal.text)
+    } else {
+        match &proposal.next {
+            Some(next) => format!("Off-Brief: replaces {next}"),
+            None => "Off-Brief".to_string(),
+        }
+    };
+    let confirm: UIElement = if proposal.can_confirm && !stopping {
+        menu_button("Confirm", MenuMessage::ConfirmProposal)
+    } else {
+        button("Confirm").into()
+    };
+    let dismiss: UIElement = if stopping {
+        button("Dismiss").into()
+    } else {
+        menu_button("Dismiss", MenuMessage::DismissProposal)
+    };
+    let mut body: Vec<UIElement> = vec![
+        text(format!("\"{}\"", proposal.callout)).size(18).into(),
+        text(format!("Targets: {}", targets_line(&proposal.targets))).into(),
+        text(brief).into(),
+    ];
+    if !proposal.can_confirm {
+        body.push(text("The first Instruction must match the Brief").size(14).into());
+    }
+    body.push(row![confirm, dismiss].spacing(5).into());
+    container(column(body).spacing(4))
+        .padding(10)
+        .width(Length::Fill)
+        .style(container::rounded_box)
+        .into()
+}
+
 fn live_groups_screen(state: &State) -> UIElement {
     let Some(live) = &state.menu.live else {
         return text("No Live groups Flight is running.").into();
@@ -700,6 +758,7 @@ fn live_groups_screen(state: &State) -> UIElement {
         lines.push(text(format!("Targets: {}", targets_line(&panel.targets))).into());
     }
     lines.extend(scoring_lines(live));
+    lines.extend(callout_lines(state, live));
 
     let give: UIElement = if panel.brief_used_up() || live.stopping() {
         button("Give instruction").into()

@@ -11,7 +11,10 @@ the pipeline rather than measures the pilot.
 Usage (from inference/, after uv sync):
     uv run python -m pilot_inference.performance.live_groups --brief briefs/example_level_holds.csv --pilot-id pilot-07
 
-Press Enter as each instruction is spoken, and type q then Enter to stop.
+Press Enter as each instruction is spoken, and type q then Enter to stop. To give one from
+what was said instead, type `callout <text>`: the sidecar reads it, says whether it matches the
+brief's next instruction, and `confirm` gives it (`dismiss` drops it). `hold` keeps samples from
+being scored until then (#294).
 Started again with the same --flight-id, it carries on that flight's brief from
 the last instruction logged for it.
 
@@ -27,7 +30,9 @@ import math
 import os
 import queue
 import socket
+import sys
 import threading
+import time
 import warnings
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,6 +62,7 @@ from pilot_inference.performance.live import (
     LIVE_CSV_FIELDS,
     Instruction,
     LiveFlight,
+    _changed,
     load_brief,
 )
 
@@ -67,6 +73,9 @@ INSTRUCTION_FIELDS = [
     "number",
     "instruction",
     *[TARGET_COLUMN[metric] for metric in METRICS],
+    # What the Instructor said, blank for the button, and whether it replaced a Brief step.
+    "callout",
+    "off_brief",
 ]
 
 UNITS = {"altitude": "ft", "heading": "deg", "vertical_speed": "ft/min", "airspeed": "kts"}
@@ -75,9 +84,38 @@ UNITS = {"altitude": "ft", "heading": "deg", "vertical_speed": "ft/min", "airspe
 # logger for a live flight, since it writes the same columns and more.
 DEFAULT_PORT = 5001
 
+# How long samples may be held back for a Callout that is never confirmed or dismissed.
+DEFAULT_HOLD_LIMIT = 60.0
+
 
 def now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def log(message: str) -> None:
+    """
+    One timestamped line on stderr. The relay writes the sidecar's stderr to the
+    Flight's <flight id>.log, which people read by hand when debugging, so what
+    happened to the Flight (Instructions, Proposed Instructions, holds) goes
+    here in words. Stderr, not stdout: with --json stdout carries events only.
+    """
+    print(f"[{now().astimezone():%Y-%m-%d %H:%M:%S}] {message}", file=sys.stderr)
+
+
+def describe_target_changes(before: dict[str, float], after: dict[str, float]) -> str:
+    """
+    The Targets that changed, as `heading 270 -> 250` joined by commas. With
+    nothing before (the first Instruction) every Target is listed as `heading 270`.
+    """
+    parts = []
+    for metric in METRICS:
+        if metric not in after:
+            continue
+        if metric not in before:
+            parts.append(f"{metric} {after[metric]:g}")
+        elif _changed(metric, before[metric], after[metric]):
+            parts.append(f"{metric} {before[metric]:g} -> {after[metric]:g}")
+    return ", ".join(parts)
 
 
 def listen(host: str, port: int) -> socket.socket:
@@ -229,20 +267,102 @@ class CsvLog:
 
 # Put on the sample queue to stop record_samples once everything before it is written.
 STOP = None
+# Put on it to make record_samples look again at its hold, which has just ended.
+WAKE = object()
+
+
+class SampleHold:
+    """
+    Samples kept back, unscored, while a Callout waits to be confirmed or dismissed.
+
+    Scoring them against the Instruction in force would be wrong once the
+    Callout is confirmed, since it is given at the moment it was spoken, before
+    they arrived. Not thread-safe; callers hold the flight's lock.
+    """
+
+    def __init__(self, limit: float = DEFAULT_HOLD_LIMIT, clock=time.monotonic):
+        self.limit = limit
+        self._clock = clock
+        self._since: float | None = None
+        self._held: list[tuple[dict, datetime]] = []
+
+    @property
+    def active(self) -> bool:
+        return self._since is not None
+
+    def start(self) -> None:
+        """Begin holding. Holding already, the limit still counts from when it began."""
+        if self._since is None:
+            self._since = self._clock()
+
+    def stop(self) -> None:
+        """End the hold. What it kept is still to be drained."""
+        self._since = None
+
+    def expired(self) -> bool:
+        return self._since is not None and self._clock() - self._since >= self.limit
+
+    def seconds_left(self) -> float | None:
+        """Until the limit ends the hold, or None when not holding."""
+        if self._since is None:
+            return None
+        return max(0.0, self.limit - (self._clock() - self._since))
+
+    @property
+    def held(self) -> int:
+        """How many samples are being kept."""
+        return len(self._held)
+
+    def keep(self, item: tuple[dict, datetime]) -> None:
+        self._held.append(item)
+
+    def drain(self) -> list[tuple[dict, datetime]]:
+        held, self._held = self._held, []
+        return held
 
 
 def record_samples(
-    samples: queue.Queue, flight: LiveFlight, lock: threading.Lock, log: CsvLog
+    samples: queue.Queue,
+    flight: LiveFlight,
+    lock: threading.Lock,
+    samples_log: CsvLog,
+    hold: SampleHold | None = None,
 ) -> None:
-    """Score and write each sample as it comes off the queue, until STOP."""
+    """
+    Score and write each sample as it comes off the queue, until STOP.
+
+    While `hold` is active samples are kept back; when it ends, by its limit or
+    by the caller, they are scored and written first, in arrival order, against
+    the instructions as they then stand.
+    """
     while True:
-        item = samples.get()
+        with lock:
+            timeout = hold.seconds_left() if hold else None
+        try:
+            item = samples.get(timeout=timeout)
+        except queue.Empty:
+            # The hold's limit has passed with nothing arriving.
+            item = WAKE
+        with lock:
+            batch = []
+            if hold is not None:
+                if item is not STOP and hold.active and not hold.expired():
+                    if item is not WAKE:
+                        hold.keep(item)
+                    continue
+                if hold.active and hold.expired():
+                    log(f"Released {hold.held} held Samples (hold limit reached)")
+                elif item is STOP and hold.held:
+                    log(f"Released {hold.held} held Samples (stopping)")
+                hold.stop()
+                batch = hold.drain()
+            if item is not STOP and item is not WAKE:
+                batch.append(item)
+            rows = [flight.add_sample(values, at) for values, at in batch]
+        for row in rows:
+            samples_log.write(row)
         if item is STOP:
             return
-        values, at = item
-        with lock:
-            row = flight.add_sample(values, at)
-        log.write(row)
 
 
 def reference_cohort(n_pilots: int, k: int, seed: int) -> tuple[CohortGroups, float]:
@@ -375,6 +495,7 @@ class ConsoleReporter:
             print("Pass --pilot-id to label these rows, or they cannot be grouped per pilot.")
         print(f"Brief: {len(brief)} instruction(s).")
         print("Press Enter as you give each one, q then Enter to stop.")
+        print("Or type callout <what you said>, then confirm or dismiss; hold keeps samples unscored.")
         # A resumed flight says where it carries on first, then what is next.
         if not resuming:
             self._next(next_text)
@@ -395,12 +516,30 @@ class ConsoleReporter:
     def status(self, payload, at):
         print(f"[{at.astimezone():%H:%M:%S}] {format_status(payload)}")
 
-    def instruction(self, *, given, total, text, settling, next_text, targets):
-        print(f"Instruction {given}/{total} given: {text}")
+    def instruction(
+        self, *, given, total, text, settling, next_text, targets, callout, off_brief
+    ):
+        label = "Off-Brief Instruction" if off_brief else "Instruction"
+        print(f"{label} {given}/{total} given: {text}")
         if not settling:
             print("  no target changed, so nothing settles")
         self._settling(settling)
         self._next(next_text)
+
+    def proposed(self, *, callout, at, targets, matches, text, can_confirm, next_text):
+        read = ", ".join(f"{metric} {value:g}" for metric, value in targets.items())
+        print(f"Callout: {callout}")
+        print(f"  read as: {read}")
+        if matches:
+            print(f"  matches the next instruction: {text}")
+        elif can_confirm:
+            print(f"  does not match the next instruction ({next_text}); confirm gives it off-brief")
+        else:
+            print("  does not match the brief, and the first instruction must come from it; dismiss it")
+        print("  confirm or dismiss?")
+
+    def not_understood(self, callout):
+        print(f"Callout not understood, no heading, altitude or airspeed in it: {callout}")
 
     def exhausted(self):
         print("No instructions left in the brief. The last one stays in force; q to stop.")
@@ -487,7 +626,9 @@ class JsonReporter:
     def status(self, payload, at):
         emit("status", at=at.astimezone().isoformat(), **payload)
 
-    def instruction(self, *, given, total, text, settling, next_text, targets):
+    def instruction(
+        self, *, given, total, text, settling, next_text, targets, callout, off_brief
+    ):
         emit(
             "instruction",
             given=given,
@@ -496,7 +637,24 @@ class JsonReporter:
             next=next_text,
             settling=_whole_seconds(settling),
             targets=targets,
+            callout=callout,
+            off_brief=off_brief,
         )
+
+    def proposed(self, *, callout, at, targets, matches, text, can_confirm, next_text):
+        emit(
+            "proposed",
+            callout=callout,
+            at=at.isoformat(timespec="milliseconds"),
+            targets=targets,
+            matches=matches,
+            text=text,
+            can_confirm=can_confirm,
+            next=next_text,
+        )
+
+    def not_understood(self, callout):
+        emit("not_understood", callout=callout)
 
     def exhausted(self):
         emit("exhausted")
@@ -526,6 +684,7 @@ def print_status(
 
 
 def instruction_row(flight: LiveFlight, instruction: Instruction, at: datetime) -> dict:
+    """The row for the instruction `flight` has just been given, timed at `at` when it took effect."""
     return {
         "timestamp": at.isoformat(timespec="milliseconds"),
         "pilot_id": flight.pilot_id,
@@ -534,7 +693,29 @@ def instruction_row(flight: LiveFlight, instruction: Instruction, at: datetime) 
         "instruction": instruction.text,
         # The targets in force after it, so a turn's row still shows the altitude it keeps.
         **{TARGET_COLUMN[metric]: value for metric, value in flight.current_targets.items()},
+        "callout": flight.current_callout or "",
+        "off_brief": "true" if flight.current_off_brief else "false",
     }
+
+
+def check_header(path: Path, fields: list[str]) -> None:
+    """
+    Exit, before anything is read or written, if `path` exists with other columns
+    than this version writes. Appending would misalign its rows, and resume
+    would not find the columns it reads.
+    """
+    if not path.exists() or path.stat().st_size == 0:
+        return
+    with path.open(newline="", encoding="utf-8") as handle:
+        header = next(csv.reader(handle), [])
+    if header == fields:
+        return
+    missing = [name for name in fields if name not in header]
+    detail = f"is missing column(s) {', '.join(missing)}" if missing else "has other columns"
+    raise SystemExit(
+        f"{path} {detail}: it was written by an earlier version of live_groups. "
+        "Move it aside, or pass a new --csv."
+    )
 
 
 def instructions_path(csv_path: Path) -> Path:
@@ -547,8 +728,10 @@ def resume(flight: LiveFlight, path: Path) -> None:
     the times they were given, so a restarted sidecar carries on with the
     targets in force and any settle window still running.
 
-    Exits if they are not the start of `flight`'s brief, since a restart with
-    another brief would score the flight against the wrong targets.
+    An Off-Brief Instruction is replayed with the targets logged for it, as it
+    took a Brief step's place live. Exits if the others are not the start of
+    `flight`'s brief, since a restart with another brief would score the flight
+    against the wrong targets.
     """
     if not path.exists():
         return
@@ -557,6 +740,20 @@ def resume(flight: LiveFlight, path: Path) -> None:
     remedy = "Pass the brief that flight was flown with, or a new --flight-id."
     for row in logged:
         number = flight.given + 1
+        callout = row["callout"] or None
+        if row["off_brief"] == "true":
+            if row["number"] != str(number):
+                raise SystemExit(
+                    f"{path} has instruction {row['number']} of flight {flight.flight_id} "
+                    f"where instruction {number} is next. {remedy}"
+                )
+            targets = {metric: float(row[TARGET_COLUMN[metric]]) for metric in METRICS}
+            flight.instruct_off_brief(
+                Instruction(row["instruction"], targets),
+                datetime.fromisoformat(row["timestamp"]),
+                callout=callout,
+            )
+            continue
         if number > len(flight.brief):
             raise SystemExit(
                 f"{path} has {len(logged)} instructions for flight {flight.flight_id}, but this "
@@ -569,7 +766,7 @@ def resume(flight: LiveFlight, path: Path) -> None:
                 f"{row['instruction']!r}, but instruction {number} of this brief is {expected!r}. "
                 f"{remedy}"
             )
-        flight.instruct(datetime.fromisoformat(row["timestamp"]))
+        flight.instruct(datetime.fromisoformat(row["timestamp"]), callout=callout)
         # Same words, different numbers: the brief was edited since the flight began.
         for metric, target in flight.current_targets.items():
             logged_target = float(row[TARGET_COLUMN[metric]])
@@ -584,6 +781,167 @@ def resume(flight: LiveFlight, path: Path) -> None:
 def next_instruction(flight: LiveFlight) -> str | None:
     """The first instruction not yet given, or None when the brief is used up."""
     return flight.brief[flight.given].text if flight.given < len(flight.brief) else None
+
+
+def read_callout(rest: str) -> tuple[str, datetime]:
+    """
+    A `callout` command's text and when it was spoken: the first word, if it is
+    an ISO time, else now. The relay sends the time of the first keystroke; typed
+    by hand it can be left out.
+    """
+    first, _, remainder = rest.partition(" ")
+    try:
+        spoken = datetime.fromisoformat(first)
+    except ValueError:
+        return rest.strip(), now()
+    # A time with no offset is the console's own clock.
+    return remainder.strip(), spoken if spoken.tzinfo else spoken.astimezone()
+
+
+class Session:
+    """
+    What the lines typed at the console, or sent by the relay, do to the flight:
+    an empty line gives the Brief's next instruction now; `callout`, `confirm`
+    and `dismiss` give one from what was said; `hold` keeps samples unscored
+    until the Callout is decided.
+    """
+
+    def __init__(self, flight, lock, hold, samples, instructions_log, reporter):
+        self.flight = flight
+        self.lock = lock
+        self.hold = hold
+        self.samples = samples
+        self.instructions_log = instructions_log
+        self.reporter = reporter
+
+    def handle(self, line: str) -> None:
+        command, _, rest = line.partition(" ")
+        command = command.lower()
+        if command == "":
+            self.give_next()
+        elif command == "hold":
+            with self.lock:
+                holding = self.hold.active
+                self.hold.start()
+            if not holding:
+                log("Holding Samples until the Callout is decided")
+                # The recorder may be waiting with no timeout; have it count the limit from now.
+                self.samples.put(WAKE)
+        elif command == "callout":
+            self.propose(*read_callout(rest))
+        elif command == "confirm":
+            self.confirm()
+        elif command == "dismiss":
+            self.dismiss()
+        else:
+            # Not stdout: with --json it carries events only (docs/adr/0005).
+            print(f"Unknown command {line!r}. Enter, callout, confirm, dismiss, hold or q.", file=sys.stderr)
+
+    def release_hold(self) -> None:
+        """End the hold, if any; the recorder then scores what it kept."""
+        with self.lock:
+            was_holding = self.hold.active
+            held = self.hold.held
+            self.hold.stop()
+        if was_holding:
+            log(f"Released {held} held Samples")
+            self.samples.put(WAKE)
+
+    def give_next(self) -> None:
+        at = now()
+        with self.lock:
+            instruction = self.flight.instruct(at)
+            # Whatever waited was read against the Brief's old next step.
+            self.flight.dismiss()
+            given = self._given(instruction) if instruction is not None else None
+        self.release_hold()
+        if given is None:
+            self.reporter.exhausted()
+            return
+        self._report(*given)
+
+    def propose(self, callout: str, spoken: datetime) -> None:
+        with self.lock:
+            proposal = self.flight.propose(callout, spoken)
+        if proposal is None:
+            log(f"Not understood: \"{callout}\"")
+            # Nothing is left to confirm or dismiss, so scoring must not wait for the limit.
+            self.release_hold()
+            self.reporter.not_understood(callout)
+            return
+        read = "matches the Brief" if proposal.matches else "Off-Brief"
+        log(f"Proposed: \"{proposal.callout}\", {read}")
+        self.reporter.proposed(
+            callout=proposal.callout,
+            at=proposal.at,
+            targets=proposal.named,
+            matches=proposal.matches,
+            text=proposal.instruction.text,
+            can_confirm=proposal.can_confirm,
+            next_text=next_instruction(self.flight),
+        )
+
+    def confirm(self) -> None:
+        with self.lock:
+            proposal = self.flight.pending
+            instruction = self.flight.confirm()
+            # Timed when it was spoken, so its settle window starts there.
+            given = self._given(instruction, proposal.at) if instruction is not None else None
+            decided = self.flight.pending is None
+        # One that cannot be confirmed waits, still held, to be dismissed.
+        if decided:
+            self.release_hold()
+        if given is not None:
+            self._report(*given)
+
+    def dismiss(self) -> None:
+        with self.lock:
+            dropped = self.flight.pending
+            self.flight.dismiss()
+        if dropped is not None:
+            # Dismissed proposals go to the log, not the CSV or the relay.
+            log(f"Dismissed: \"{dropped.callout}\"")
+        self.release_hold()
+
+    def _given(
+        self, instruction: Instruction, spoken: datetime | None = None
+    ) -> tuple[dict, dict, str]:
+        """
+        The instructions CSV row, report fields and log line for what was just
+        given; hold the lock.
+        """
+        flight = self.flight
+        # current_at, not the Proposed Instruction's time: a Callout's time can be clamped later.
+        row = instruction_row(flight, instruction, flight.current_at)
+        # Settling is read now: a Callout's window began when it was spoken, and part has gone.
+        report = dict(
+            given=flight.given,
+            total=len(flight.brief),
+            text=instruction.text,
+            settling=flight.settling(now()),
+            next_text=next_instruction(flight),
+            targets=dict(flight.current_targets),
+            callout=flight.current_callout,
+            off_brief=flight.current_off_brief,
+        )
+        message = f"Instruction {flight.given}/{len(flight.brief)}: {instruction.text}"
+        if flight.current_off_brief:
+            message += ", Off-Brief"
+        if flight.current_callout is not None:
+            # `spoken` is when it was said; it took effect no earlier than the instruction before it.
+            message += (
+                f", Callout \"{flight.current_callout}\" spoken {spoken.astimezone():%H:%M:%S}"
+                f", given from {flight.current_at.astimezone():%H:%M:%S}"
+            )
+        changes = describe_target_changes(flight.previous_targets, flight.current_targets)
+        if changes:
+            message += f", {changes}"
+        return row, report, message
+
+    def _report(self, row: dict, report: dict, message: str) -> None:
+        self.instructions_log.write(row)
+        log(message)
+        self.reporter.instruction(**report)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -616,6 +974,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--interval", type=float, default=5.0, help="Seconds between status lines")
     parser.add_argument(
+        "--hold-limit",
+        type=float,
+        default=DEFAULT_HOLD_LIMIT,
+        help="Seconds after `hold` that samples are kept back unscored if the Callout is neither "
+        "confirmed nor dismissed",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Write one JSON event per line to stdout instead of console text, for the relay "
@@ -640,6 +1005,8 @@ def main(argv=None) -> None:
             args.flight_id or new_flight_id(),
             settle=timedelta(seconds=args.settle),
         )
+        check_header(args.csv, LIVE_CSV_FIELDS)
+        check_header(instructions_path(args.csv), INSTRUCTION_FIELDS)
         # A generated flight id is new, so only a named one can have been started before.
         if args.flight_id:
             resume(flight, instructions_path(args.csv))
@@ -662,8 +1029,9 @@ def main(argv=None) -> None:
     stop = threading.Event()
     samples: queue.Queue = queue.Queue()
 
+    hold = SampleHold(args.hold_limit)
     recorder = threading.Thread(
-        target=record_samples, args=(samples, flight, lock, samples_log), daemon=True
+        target=record_samples, args=(samples, flight, lock, samples_log, hold), daemon=True
     )
     listener = RelayListener(server, samples, reporter)
     listener.start()
@@ -703,27 +1071,10 @@ def main(argv=None) -> None:
             targets=dict(flight.current_targets),
         )
 
+    session = Session(flight, lock, hold, samples, instructions_log, reporter)
     try:
-        for _ in commands():
-            at = now()
-            with lock:
-                instruction = flight.instruct(at)
-                if instruction is not None:
-                    row = instruction_row(flight, instruction, at)
-                    settling = flight.settling(at)
-                    targets = dict(flight.current_targets)
-            if instruction is None:
-                reporter.exhausted()
-                continue
-            instructions_log.write(row)
-            reporter.instruction(
-                given=flight.given,
-                total=len(brief),
-                text=instruction.text,
-                settling=settling,
-                next_text=next_instruction(flight),
-                targets=targets,
-            )
+        for line in commands():
+            session.handle(line)
     except (EOFError, KeyboardInterrupt):
         pass
     finally:
