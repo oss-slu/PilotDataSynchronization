@@ -92,6 +92,18 @@ _Avoid_: Segment (the client's seven phases), phase
 A directive to the pilot that sets new **Targets** from the moment it is given, such as "change heading to 20". Targets it does not mention carry over from the one before. The client's instructions are standardized across pilots.
 _Avoid_: Command, prompt, target change
 
+**Callout**:
+What the **Instructor** says aloud to give an **Instruction**, such as "turn right heading three six zero". A Callout alone sets no **Targets**.
+_Avoid_: Command, transcript, radio call
+
+**Proposed Instruction**:
+An **Instruction** read from a **Callout** and waiting for the **Instructor** to confirm it. Once confirmed, it is an Instruction given at the moment the Callout was spoken.
+_Avoid_: Detected instruction, suggestion
+
+**Off-Brief Instruction**:
+An **Instruction** confirmed from a **Callout** that does not match the **Brief**'s next Instruction. It takes that Instruction's place, so the Brief moves on past it; **Targets** it does not name carry over from the Instruction before, as with any Instruction. A **Flight**'s first Instruction cannot be Off-Brief, so every Flight starts with all its Targets from the Brief.
+_Avoid_: Unscripted instruction, override
+
 **Instructor**:
 The person running a **Flight**, who gives its **Instructions**.
 _Avoid_: Operator
@@ -150,6 +162,7 @@ _Avoid_: Fake data, dummy data, mock data
 - A **Sample** has one value per telemetry field, and one **Deviation** per **Flight dynamics factor** once a **Target** exists.
 - A **Flight** is divided into **Segments**, and is also flown as a sequence of **Legs**. A **Brief** lists its **Instructions** in order.
 - An **Instruction** sets new **Targets** from the moment it is given. The targets it changes are not scored during its **Settle window**.
+- A **Callout** becomes a **Proposed Instruction**, which is checked against the next **Instruction** in the **Brief**: it matches when every **Target** it names agrees. The **Instructor** confirms or dismisses it. Once confirmed, it is an **Instruction** given when the Callout was spoken: the Brief's next Instruction if it matched, otherwise an **Off-Brief Instruction**. A dismissed one changes nothing.
 - A **Pilot** falls into exactly one **Performance group**, decided by their **Deviation features** alone. A pilot outside the **Reference cohort** is placed in the nearest group without changing the groups.
 - **Pilot metadata** is compared against **Performance groups** after they are formed; it does not form them.
 - Out of scope: a **Sample** receives exactly one **Flight event label**, and a **Flight phase** is a kind of **Flight event label**.
@@ -158,6 +171,6 @@ _Avoid_: Fake data, dummy data, mock data
 
 - **Pilot rating** is the type of certification, not a performance score (client, see `docs/client_meeting_notes.md`). Whether it means the same as certification level, or an extra rating such as instrument, is still unclear.
 - **Target** source is the **Instruction**: the client gives standardized, timestamped instructions during the flight, and iMotions holds the timestamps. Her **Brief** and timestamps have not been shared, so targets exist only for flights we brief ourselves. The heading reference for her routes (true vs. magnetic) is unresolved.
-- Climbs are not settled: whether altitude **Deviation** counts while the pilot climbs to a new altitude **Target**, or only after level-off. A climb outlasts a **Settle window**. Our level-hold **Briefs** avoid the question; the client's scenario does not.
+- Climbs are not settled: whether altitude **Deviation** counts while the pilot climbs to a new altitude **Target**, or only after level-off. A climb outlasts a **Settle window**. Our level-hold **Briefs** avoid the question; the client's scenario does not. An **Off-Brief Instruction** that climbs names only the altitude, so the vertical speed **Target** it leaves alone is scored throughout the climb; this is settled with climbs in general.
 - **Leg** and **Segment** may or may not line up. The client's seven **Segments** are unknown until she shares them, so how they map to our **Legs** is open.
 - **Segment** names and boundaries are unknown until the client shares her seven-phase segmentation, which she marks by hand from the iMotions audio and video. Detecting **Instructions** automatically, for example from the eye tracker's audio, is later work; today the client segments by hand. For **Flights** we fly ourselves the plan is to transcribe the **Instructor**'s spoken callouts and have the **Instructor** confirm each detected **Instruction** before it takes effect.
