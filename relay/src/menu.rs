@@ -1,24 +1,33 @@
-//! The start menu, the Pilot and Flight screens, and Capture mode (#290).
+//! The start menu, the Pilot and Flight screens, Capture mode (#290) and Live
+//! groups mode (#293).
 //!
 //! The relay window opens on a start menu where a Pilot is picked or added.
 //! From the main window the Instructor edits that pilot's Pilot metadata,
 //! starts a new Flight, or merges every Flight into one file. Starting a Flight
-//! in Capture mode records it in `flights.csv` and starts the capture logger as
-//! a child process. The existing connection controls keep working alongside.
+//! records it in `flights.csv` and starts a child process: the capture logger
+//! in Capture mode, or the live groups sidecar in Live groups mode, whose
+//! events the window reads and shows (docs/adr/0005). The existing connection
+//! controls keep working alongside.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use iced::Task;
 
+use crate::events::{ListenerEvent, MapPilot, MapPoint, Status, PROTOCOL_VERSION};
 use crate::launch::{
-    self, Launcher, ProcessLauncher, ProcessState, RunningProcess, SampleCounter,
+    self, Launcher, ProcessLauncher, ProcessState, RunningProcess, SampleCounter, Sidecar,
 };
 use crate::pilots::{FlightMode, Pilot, PilotMetadata, PilotStore};
 use crate::{Message, State};
 
 /// How often the Samples are recounted and the mirror is retried.
 const POLL_EVERY: Duration = Duration::from_secs(1);
+
+/// How long a sidecar is given to write its files and exit after `q` before
+/// it is killed.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// Shown when a screen needs a pilot and none is selected.
 const NO_PILOT: &str = "No pilot is selected.";
@@ -31,6 +40,7 @@ pub(crate) enum Screen {
     Main,
     NewFlight,
     Capturing,
+    LiveGroups,
 }
 
 /// The New pilot / Edit Pilot metadata form, as typed.
@@ -49,10 +59,11 @@ fn due(last: Option<Instant>, now: Instant) -> bool {
     last.map_or(true, |t| now.duration_since(t) >= POLL_EVERY)
 }
 
-/// Pointing the mirror at the logger. The logger takes a few seconds to start
-/// under uv, so the relay retries about once a second until it is listening.
+/// Pointing the mirror at the logger or sidecar. It takes a few seconds to
+/// start under uv, so the relay retries about once a second until it is
+/// listening.
 pub(crate) struct MirrorRetry {
-    /// The port the logger listens on.
+    /// The port the logger or sidecar listens on.
     pub port: u16,
     last_attempt: Option<Instant>,
     /// A failed attempt is logged once per capture, not once a second.
@@ -111,6 +122,153 @@ pub(crate) struct FlightCapture {
     pub mirror: MirrorRetry,
 }
 
+/// The sidecar's own link to the relay's mirror, as it last reported it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SidecarLink {
+    /// `connected`, `failed` or `disconnected`.
+    pub state: String,
+    /// Why it failed, if it did.
+    pub message: String,
+}
+
+/// What the Live groups panel shows: everything the sidecar has reported.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LivePanel {
+    /// The reference pilots on the group map.
+    pub cohort: Vec<MapPilot>,
+    /// How many groups were fitted, and on how many reference pilots.
+    pub fitted: Option<(u32, u32)>,
+    /// How well the groups held up when refitted with other seeds.
+    pub agreement: Option<f64>,
+    /// Instructions given so far, and in the whole Brief.
+    pub given: u32,
+    pub total: u32,
+    /// The text of the Instruction in force. `None` before the first.
+    pub instruction: Option<String>,
+    /// The Instruction that comes next. `None` once the Brief is used up.
+    pub next: Option<String>,
+    /// The Targets in force, by factor.
+    pub targets: BTreeMap<String, f64>,
+    /// Whole seconds left in each factor's settle window.
+    pub settling: BTreeMap<String, u32>,
+    pub status: Option<Status>,
+    /// Where the pilot last was on the group map.
+    pub position: Option<MapPoint>,
+    pub link: Option<SidecarLink>,
+    /// The sidecar said the Brief has no Instruction left.
+    pub exhausted: bool,
+    /// The last thing the sidecar called an error.
+    pub last_error: Option<String>,
+}
+
+impl LivePanel {
+    /// Take in one event. The return is a line for the event log, when the
+    /// event is worth one.
+    fn apply(&mut self, event: ListenerEvent) -> Option<String> {
+        match event {
+            ListenerEvent::Fitting { k, cohort_pilots } => {
+                self.fitted = Some((k, cohort_pilots));
+            }
+            ListenerEvent::Cohort {
+                agreement, pilots, ..
+            } => {
+                self.agreement = Some(agreement);
+                self.cohort = pilots;
+            }
+            ListenerEvent::Started { total, next, .. } => {
+                self.total = total;
+                self.next = next;
+            }
+            ListenerEvent::Resumed {
+                given,
+                total,
+                text,
+                next,
+                settling,
+                targets,
+            }
+            | ListenerEvent::Instruction {
+                given,
+                total,
+                text,
+                next,
+                settling,
+                targets,
+            } => {
+                self.given = given;
+                self.total = total;
+                self.instruction = Some(text);
+                self.next = next;
+                self.settling = settling;
+                self.targets = targets;
+            }
+            ListenerEvent::Relay {
+                state,
+                address,
+                message,
+            } => {
+                let line = match state.as_str() {
+                    "failed" => Some(format!("The sidecar could not read the mirror: {message}")),
+                    "connected" => Some(format!("The sidecar is reading the mirror ({address})")),
+                    _ => None,
+                };
+                self.link = Some(SidecarLink { state, message });
+                return line;
+            }
+            ListenerEvent::Status(status) => {
+                if let Some(position) = status.position.clone() {
+                    self.position = Some(position);
+                }
+                self.status = Some(status);
+            }
+            ListenerEvent::Exhausted => self.exhausted = true,
+            ListenerEvent::Stopped {
+                scored_seconds,
+                given,
+            } => {
+                return Some(format!(
+                    "The sidecar scored {scored_seconds:.0} s over {given} Instructions"
+                ));
+            }
+            ListenerEvent::Error { message } => {
+                self.last_error = Some(message.clone());
+                return Some(format!("The sidecar reported an error: {message}"));
+            }
+            ListenerEvent::UnexpectedVersion { version } => {
+                return Some(format!(
+                    "The sidecar writes protocol version {version} and this relay reads \
+                     {PROTOCOL_VERSION}, so some of what it reports may be missing"
+                ));
+            }
+        }
+        None
+    }
+
+    /// Every Instruction in the Brief has been given.
+    pub fn brief_used_up(&self) -> bool {
+        self.exhausted || (self.total > 0 && self.given >= self.total)
+    }
+}
+
+/// A Flight run in Live groups mode: the sidecar, and what it has reported.
+pub(crate) struct LiveGroupsFlight {
+    pub flight_id: String,
+    pub csv: PathBuf,
+    /// Its stderr, and any stdout line that is not an event.
+    pub log: PathBuf,
+    pub sidecar: Box<dyn Sidecar>,
+    pub mirror: MirrorRetry,
+    pub panel: LivePanel,
+    /// When Stop asked the sidecar to quit. `None` while it runs.
+    pub stopping_since: Option<Instant>,
+}
+
+impl LiveGroupsFlight {
+    pub fn stopping(&self) -> bool {
+        self.stopping_since.is_some()
+    }
+}
+
 /// The merge, while it is running.
 pub(crate) struct RunningMerge {
     pub process: Box<dyn RunningProcess>,
@@ -132,8 +290,16 @@ pub(crate) struct Menu {
     pub current_pilot: Option<String>,
     pub pilot_form: PilotForm,
     pub flight_id_field: String,
+    /// How the next Flight will be run, chosen on the New flight screen.
+    pub flight_mode: FlightMode,
+    /// The Briefs on offer in Live groups mode, read when New flight opens.
+    pub briefs: Vec<String>,
+    pub picked_brief: Option<String>,
     pub capture: Option<FlightCapture>,
+    pub live: Option<LiveGroupsFlight>,
     pub merge: Option<RunningMerge>,
+    /// How long a sidecar is given to exit after Stop before it is killed.
+    pub stop_grace: Duration,
     /// The last problem, shown on the current screen. Cleared by the next
     /// successful action.
     pub error: Option<String>,
@@ -249,8 +415,13 @@ impl Default for Menu {
             current_pilot: None,
             pilot_form: PilotForm::default(),
             flight_id_field: String::new(),
+            flight_mode: FlightMode::Capture,
+            briefs: Vec::new(),
+            picked_brief: None,
             capture: None,
+            live: None,
             merge: None,
+            stop_grace: STOP_GRACE,
             error: None,
             launcher: Box::new(ProcessLauncher),
         }
@@ -275,10 +446,13 @@ pub(crate) enum MenuMessage {
     ChangePilot,
     NewFlight,
     MergeFlights,
-    // New flight and Capture mode
+    // New flight, Capture mode and Live groups mode
     FlightIdChanged(String),
-    StartCapture,
-    StopCapture,
+    ModePicked(FlightMode),
+    BriefPicked(String),
+    StartFlight,
+    StopFlight,
+    GiveInstruction,
 }
 
 pub(crate) fn update(state: &mut State, message: MenuMessage) -> Task<Message> {
@@ -325,17 +499,38 @@ pub(crate) fn update(state: &mut State, message: MenuMessage) -> Task<Message> {
             Some(pilot) => {
                 menu.flight_id_field =
                     launch::suggest_flight_id(&pilot, chrono::Local::now().naive_local());
+                menu.briefs = menu
+                    .inference_dir
+                    .as_ref()
+                    .map(|dir| launch::list_briefs(dir))
+                    .unwrap_or_default();
+                if menu.picked_brief.as_ref().is_some_and(|b| !menu.briefs.contains(b)) {
+                    menu.picked_brief = None;
+                }
                 menu.go_to(Screen::NewFlight);
             }
             None => menu.error = Some(NO_PILOT.to_string()),
         },
         MenuMessage::FlightIdChanged(id) => menu.flight_id_field = id,
-        MenuMessage::StartCapture => {
-            if let Err(message) = start_capture(state) {
+        MenuMessage::ModePicked(mode) => menu.flight_mode = mode,
+        MenuMessage::BriefPicked(brief) => menu.picked_brief = Some(brief),
+        MenuMessage::StartFlight => {
+            let started = match state.menu.flight_mode {
+                FlightMode::Capture => start_capture(state),
+                FlightMode::LiveGroups => start_live_groups(state),
+            };
+            if let Err(message) = started {
                 state.menu.error = Some(message);
             }
         }
-        MenuMessage::StopCapture => stop_capture(state),
+        MenuMessage::StopFlight => {
+            if state.menu.live.is_some() {
+                stop_live_groups(state);
+            } else {
+                stop_capture(state);
+            }
+        }
+        MenuMessage::GiveInstruction => give_instruction(state),
         MenuMessage::MergeFlights => {
             if menu.merge.is_none() {
                 menu.error = start_merge(menu).err();
@@ -345,10 +540,25 @@ pub(crate) fn update(state: &mut State, message: MenuMessage) -> Task<Message> {
     Task::none()
 }
 
-/// Start the capture logger for the Flight named in the form, record the
-/// Flight, and connect the streams. On `Err` the Instructor stays on the New
-/// flight screen and nothing is recorded.
-fn start_capture(state: &mut State) -> Result<(), String> {
+/// What both modes check before starting a Flight.
+struct FlightPlan {
+    flight_id: String,
+    pilot_id: String,
+    inference_dir: PathBuf,
+    store: PilotStore,
+    /// Where this mode writes the Flight's Samples.
+    csv: PathBuf,
+    /// The port the child listens on for the mirror.
+    port: u16,
+}
+
+/// Check the Flight named in the form can start: a valid id, not already in
+/// `flights.csv`, no file in the way, and a mirror address on this PC.
+/// `csv_path` is where the mode writes its Samples.
+fn plan_flight(
+    state: &State,
+    csv_path: fn(&std::path::Path, &str) -> PathBuf,
+) -> Result<FlightPlan, String> {
     let menu = &state.menu;
     let flight_id = menu.flight_id_field.trim().to_string();
     launch::validate_flight_id(&flight_id).map_err(|e| e.to_string())?;
@@ -362,9 +572,9 @@ fn start_capture(state: &mut State) -> Result<(), String> {
     if flights.iter().any(|f| f.flight_id == flight_id) {
         return Err(format!("A Flight with ID {flight_id} already exists."));
     }
-    // The logger appends, so an old file would collect a second Flight's
+    // The child appends, so an old file would collect a second Flight's
     // Samples even when flights.csv has no row for it.
-    let csv = launch::flight_csv_path(&inference_dir, &flight_id);
+    let csv = csv_path(&inference_dir, &flight_id);
     if csv.exists() {
         return Err(format!(
             "A file for Flight {flight_id} already exists: {}",
@@ -372,6 +582,28 @@ fn start_capture(state: &mut State) -> Result<(), String> {
         ));
     }
     let port = launch::logger_port(&state.mirror_addr_field).map_err(|e| e.to_string())?;
+    Ok(FlightPlan {
+        flight_id,
+        pilot_id,
+        inference_dir,
+        store,
+        csv,
+        port,
+    })
+}
+
+/// Start the capture logger for the Flight named in the form, record the
+/// Flight, and connect the streams. On `Err` the Instructor stays on the New
+/// flight screen and nothing is recorded.
+fn start_capture(state: &mut State) -> Result<(), String> {
+    let FlightPlan {
+        flight_id,
+        pilot_id,
+        inference_dir,
+        store,
+        csv,
+        port,
+    } = plan_flight(state, launch::flight_csv_path)?;
 
     let spec = launch::capture_command(&inference_dir, &pilot_id, &flight_id, port);
     let mut process = state.menu.launcher.launch(&spec).map_err(launch_error)?;
@@ -403,43 +635,104 @@ fn start_capture(state: &mut State) -> Result<(), String> {
         "Capture started for Flight {flight_id}, writing {}",
         csv.display()
     ));
-    connect_streams(state, port);
+    connect_streams(state, port, "logger");
+    Ok(())
+}
+
+/// Start the live groups sidecar for the Flight named in the form on the
+/// picked Brief, record the Flight, and connect the streams. On `Err` the
+/// Instructor stays on the New flight screen and nothing is recorded.
+fn start_live_groups(state: &mut State) -> Result<(), String> {
+    let FlightPlan {
+        flight_id,
+        pilot_id,
+        inference_dir,
+        store,
+        csv,
+        port,
+    } = plan_flight(state, launch::live_flight_csv_path)?;
+    let brief = match state.menu.picked_brief.clone() {
+        Some(brief) if state.menu.briefs.contains(&brief) => brief,
+        Some(brief) => return Err(format!("The Brief {brief:?} is not in inference/briefs/.")),
+        None => return Err("Pick a Brief to play.".to_string()),
+    };
+
+    let spec = launch::live_groups_command(&inference_dir, &pilot_id, &flight_id, &brief, port);
+    let mut sidecar = state
+        .menu
+        .launcher
+        .launch_sidecar(&spec)
+        .map_err(launch_error)?;
+
+    // Only a sidecar that is really running gets a row in flights.csv.
+    if let Err(e) = store.start_flight(
+        &flight_id,
+        &pilot_id,
+        FlightMode::LiveGroups,
+        Some(&brief),
+        &chrono::Local::now().to_rfc3339(),
+    ) {
+        sidecar.kill();
+        return Err(format!("Could not record the Flight: {e:#}"));
+    }
+
+    state.menu.live = Some(LiveGroupsFlight {
+        flight_id: flight_id.clone(),
+        csv: csv.clone(),
+        log: spec.log,
+        sidecar,
+        mirror: MirrorRetry::new(port),
+        panel: LivePanel::default(),
+        stopping_since: None,
+    });
+    state.menu.go_to(Screen::LiveGroups);
+    state.log_event(format!(
+        "Live groups started for Flight {flight_id} on Brief {brief}, writing {}",
+        csv.display()
+    ));
+    connect_streams(state, port, "sidecar");
     Ok(())
 }
 
 /// Connect the streams the way the buttons do. Problems here are logged and do
-/// not undo the Flight.
-fn connect_streams(state: &mut State, port: u16) {
+/// not undo the Flight. `what` names the child the mirror is waiting for.
+fn connect_streams(state: &mut State, port: u16, what: &str) {
     if state.tcp_thread_handle.is_none() && !state.tcp_addr_field.trim().is_empty() {
         let address = state.tcp_addr_field.clone();
         crate::update::connect_tcp_with_validation_and_save(state, address);
     }
     if state.tcp_thread_handle.is_none() {
         // Polling hooks the mirror up as soon as TCP is connected.
-        state.log_event(
+        state.log_event(format!(
             "Enter the iMotions address (or the mock server's) and press Connect TCP; \
-             the mirror will reach the logger once TCP is connected."
-                .to_string(),
-        );
+             the mirror will reach the {what} once TCP is connected."
+        ));
         return;
     }
-    state.log_event(format!("Waiting for the logger on port {port}…"));
+    state.log_event(format!("Waiting for the {what} on port {port}…"));
     try_mirror(state);
 }
 
-/// Point the mirror at the capture's logger. A failure is logged once per
-/// capture, so retrying does not fill the event log.
+/// The mirror retry of whichever Flight is running.
+fn mirror_of(menu: &mut Menu) -> Option<&mut MirrorRetry> {
+    match (menu.capture.as_mut(), menu.live.as_mut()) {
+        (Some(capture), _) => Some(&mut capture.mirror),
+        (None, Some(live)) => Some(&mut live.mirror),
+        (None, None) => None,
+    }
+}
+
+/// Point the mirror at the running Flight's logger or sidecar. A failure is
+/// logged once per Flight, so retrying does not fill the event log.
 fn try_mirror(state: &mut State) {
-    let Some(capture) = state.menu.capture.as_mut() else {
+    let Some(mirror) = mirror_of(&mut state.menu) else {
         return;
     };
-    capture.mirror.note_attempt(Instant::now());
-    let address = capture.mirror.address();
+    mirror.note_attempt(Instant::now());
+    let address = mirror.address();
     if let Err(e) = state.mirror_connect(address) {
-        if let Some(capture) = state.menu.capture.as_mut() {
-            if capture.mirror.note_failure() {
-                state.log_event(format!("Mirror connect failed: {e}"));
-            }
+        if mirror_of(&mut state.menu).is_some_and(|m| m.note_failure()) {
+            state.log_event(format!("Mirror connect failed: {e}"));
         }
     }
 }
@@ -478,16 +771,18 @@ fn start_merge(menu: &mut Menu) -> Result<(), String> {
     Ok(())
 }
 
-/// Is a capture running whose mirror has not reached the logger yet? Refused
-/// connection attempts are expected then, so the GUI does not log each one.
-pub(crate) fn waiting_for_logger(state: &State) -> bool {
-    state.menu.capture.as_ref().is_some_and(|c| c.mirror.waiting())
+/// Is a Flight running whose mirror has not reached its logger or sidecar yet?
+/// Refused connection attempts are expected then, so the GUI does not log each
+/// one.
+pub(crate) fn waiting_for_logger(state: &mut State) -> bool {
+    mirror_of(&mut state.menu).is_some_and(|m| m.waiting())
 }
 
-/// The mirror reached the logger: from now on its disconnects are news.
+/// The mirror reached the logger or sidecar: from now on its disconnects are
+/// news.
 pub(crate) fn note_mirror_connected(state: &mut State) {
-    if let Some(capture) = state.menu.capture.as_mut() {
-        capture.mirror.note_connected();
+    if let Some(mirror) = mirror_of(&mut state.menu) {
+        mirror.note_connected();
     }
 }
 
@@ -506,6 +801,36 @@ fn stop_capture(state: &mut State) {
         capture.csv.display()
     ));
     state.menu.go_to(Screen::Main);
+}
+
+/// Press Enter in the sidecar's console: the Instructor has just spoken the
+/// next Instruction.
+fn give_instruction(state: &mut State) {
+    let Some(live) = state.menu.live.as_mut() else {
+        return;
+    };
+    if live.stopping() {
+        return;
+    }
+    if let Err(e) = live.sidecar.send("") {
+        state.menu.error = Some(format!("Could not send the Instruction to the sidecar: {e}"));
+    }
+}
+
+/// Ask the sidecar to stop. It writes its files and exits by itself, and
+/// `poll` ends the Flight once it has (or kills it if it takes too long).
+fn stop_live_groups(state: &mut State) {
+    let Some(live) = state.menu.live.as_mut() else {
+        return;
+    };
+    if live.stopping() {
+        return;
+    }
+    live.stopping_since = Some(Instant::now());
+    // A sidecar that is already gone cannot be told; `poll` sees it has exited.
+    let _ = live.sidecar.send("q");
+    let message = format!("Stopping Live groups for Flight {}", live.flight_id);
+    state.log_event(message);
 }
 
 /// Open the Pilot form on the current pilot's stored metadata.
@@ -542,6 +867,7 @@ fn edit_pilot(menu: &mut Menu) {
 pub(crate) fn poll(state: &mut State) {
     poll_merge(state);
     poll_capture(state);
+    poll_live_groups(state);
 }
 
 /// Notice that the merge has finished, and say how it went.
@@ -582,11 +908,95 @@ fn poll_capture(state: &mut State) {
         capture.samples = capture.counter.count();
         capture.last_counted = Some(now);
     }
-    // The logger takes a few seconds to start under uv.
-    let retry = capture.mirror.due(now);
-    if retry && state.tcp_thread_handle.is_some() && !state.mirror_connected {
+    retry_mirror(state, now);
+}
+
+/// The logger or sidecar takes a few seconds to start under uv: retry the
+/// mirror until it is listening.
+fn retry_mirror(state: &mut State, now: Instant) {
+    let due = mirror_of(&mut state.menu).is_some_and(|m| m.due(now));
+    if due && state.tcp_thread_handle.is_some() && !state.mirror_connected {
         try_mirror(state);
     }
+}
+
+/// Read what the sidecar has reported, and notice that it has exited.
+fn poll_live_groups(state: &mut State) {
+    let Some(live) = state.menu.live.as_mut() else {
+        return;
+    };
+    let mut notes = Vec::new();
+    notes.extend(
+        live.sidecar
+            .take_events()
+            .into_iter()
+            .filter_map(|event| live.panel.apply(event)),
+    );
+    let exited = live.sidecar.state();
+    if matches!(exited, ProcessState::Exited(_)) {
+        // Whatever it wrote last arrives with the exit.
+        notes.extend(
+            live.sidecar
+                .take_events()
+                .into_iter()
+                .filter_map(|event| live.panel.apply(event)),
+        );
+    }
+    for note in notes {
+        state.log_event(note);
+    }
+
+    let Some(live) = state.menu.live.as_ref() else {
+        return;
+    };
+    match (exited, live.stopping_since) {
+        (ProcessState::Exited(_), Some(_)) => {
+            let message = format!("Live groups stopped for Flight {}", live.flight_id);
+            end_live_groups(state, message, None);
+        }
+        (ProcessState::Exited(code), None) => sidecar_exited(state, code),
+        (ProcessState::Running, Some(since)) if since.elapsed() >= state.menu.stop_grace => {
+            let message = format!(
+                "Live groups for Flight {} did not stop when asked, so it was ended",
+                live.flight_id
+            );
+            if let Some(live) = state.menu.live.as_mut() {
+                live.sidecar.kill();
+            }
+            end_live_groups(state, message, None);
+        }
+        (ProcessState::Running, _) => retry_mirror(state, Instant::now()),
+    }
+}
+
+/// The sidecar ended without being asked to: end the Flight, say why if it
+/// said, and point at its log.
+fn sidecar_exited(state: &mut State, code: Option<i32>) {
+    let Some(live) = state.menu.live.as_ref() else {
+        return;
+    };
+    let reason = live
+        .panel
+        .last_error
+        .as_ref()
+        .map_or(String::new(), |why| format!(": {why}"));
+    let message = format!(
+        "The Live groups sidecar for Flight {} stopped on its own (exit code {}){reason}. See {}",
+        live.flight_id,
+        describe_exit(code),
+        live.log.display()
+    );
+    end_live_groups(state, message.clone(), Some(message));
+}
+
+/// The Live groups Flight is over: let go of the mirror and go back to the
+/// main window. `logged` goes to the event log, `error` to the window.
+fn end_live_groups(state: &mut State, logged: String, error: Option<String>) {
+    state.menu.live = None;
+    release_mirror(state);
+    state.log_event(logged);
+    state.menu.go_to(Screen::Main);
+    state.menu.error = error;
 }
 
 /// The logger ended without being asked to: end the Flight and point at its log.
@@ -612,6 +1022,9 @@ pub(crate) fn shutdown(state: &mut State) {
     if let Some(capture) = state.menu.capture.as_mut() {
         capture.process.kill();
     }
+    if let Some(live) = state.menu.live.as_mut() {
+        live.sidecar.kill();
+    }
     if let Some(merge) = state.menu.merge.as_mut() {
         merge.process.kill();
     }
@@ -620,7 +1033,8 @@ pub(crate) fn shutdown(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::launch::CommandSpec;
+    use crate::events::ListenerEvent;
+    use crate::launch::{CommandSpec, Sidecar};
     use crate::pilots::PilotMetadata;
     use crate::update::update as gui_update;
     use std::path::Path;
@@ -653,10 +1067,48 @@ mod tests {
 
     type Launched = Arc<Mutex<Vec<(CommandSpec, Arc<Mutex<FakeProcessState>>)>>>;
 
+    /// A sidecar the test controls: it hands over the events the test queues,
+    /// and keeps every line the relay sends it.
+    #[derive(Debug, Default)]
+    struct FakeSidecarState {
+        process: FakeProcessState,
+        queued: Vec<ListenerEvent>,
+        sent: Vec<String>,
+    }
+
+    struct FakeSidecar(Arc<Mutex<FakeSidecarState>>);
+
+    impl RunningProcess for FakeSidecar {
+        fn state(&mut self) -> ProcessState {
+            match self.0.lock().unwrap().process.exit {
+                None => ProcessState::Running,
+                Some(code) => ProcessState::Exited(code),
+            }
+        }
+        fn kill(&mut self) {
+            let mut sidecar = self.0.lock().unwrap();
+            sidecar.process.killed = true;
+            sidecar.process.exit.get_or_insert(None);
+        }
+    }
+
+    impl Sidecar for FakeSidecar {
+        fn send(&mut self, line: &str) -> std::io::Result<()> {
+            self.0.lock().unwrap().sent.push(line.to_string());
+            Ok(())
+        }
+        fn take_events(&mut self) -> Vec<ListenerEvent> {
+            std::mem::take(&mut self.0.lock().unwrap().queued)
+        }
+    }
+
+    type LaunchedSidecars = Arc<Mutex<Vec<(CommandSpec, Arc<Mutex<FakeSidecarState>>)>>>;
+
     /// Records what was launched and hands back processes the test controls.
     #[derive(Clone, Default)]
     struct FakeLauncher {
         launched: Launched,
+        sidecars: LaunchedSidecars,
         fail_with: Option<std::io::ErrorKind>,
     }
 
@@ -668,6 +1120,15 @@ mod tests {
             let process = Arc::new(Mutex::new(FakeProcessState::default()));
             self.launched.lock().unwrap().push((spec.clone(), process.clone()));
             Ok(Box::new(FakeProcess(process)))
+        }
+
+        fn launch_sidecar(&mut self, spec: &CommandSpec) -> std::io::Result<Box<dyn Sidecar>> {
+            if let Some(kind) = self.fail_with {
+                return Err(std::io::Error::from(kind));
+            }
+            let sidecar = Arc::new(Mutex::new(FakeSidecarState::default()));
+            self.sidecars.lock().unwrap().push((spec.clone(), sidecar.clone()));
+            Ok(Box::new(FakeSidecar(sidecar)))
         }
     }
 
@@ -889,7 +1350,7 @@ mod tests {
     fn start(state: &mut State, flight_id: &str) {
         send(state, MenuMessage::NewFlight);
         send(state, MenuMessage::FlightIdChanged(flight_id.into()));
-        send(state, MenuMessage::StartCapture);
+        send(state, MenuMessage::StartFlight);
     }
 
     fn launched_count(launcher: &FakeLauncher) -> usize {
@@ -909,7 +1370,7 @@ mod tests {
         assert!(validate_flight_id(&offered).is_ok(), "{offered:?}");
 
         send(&mut state, MenuMessage::FlightIdChanged(" F1 ".into()));
-        send(&mut state, MenuMessage::StartCapture);
+        send(&mut state, MenuMessage::StartFlight);
 
         assert_eq!(state.menu.screen, Screen::Capturing);
         assert_eq!(state.menu.error, None);
@@ -1012,7 +1473,7 @@ mod tests {
         let mut state = at_main(&inference, &launcher);
         start(&mut state, "F1");
 
-        send(&mut state, MenuMessage::StopCapture);
+        send(&mut state, MenuMessage::StopFlight);
 
         assert!(process(&launcher, 0).lock().unwrap().killed);
         assert_eq!(state.menu.screen, Screen::Main);
@@ -1100,7 +1561,7 @@ mod tests {
             state.event_log
         );
 
-        send(&mut state, MenuMessage::StopCapture);
+        send(&mut state, MenuMessage::StopFlight);
         let _ = state.tcp_disconnect();
     }
 
@@ -1142,7 +1603,7 @@ mod tests {
             state.event_log
         );
 
-        send(&mut state, MenuMessage::StopCapture);
+        send(&mut state, MenuMessage::StopFlight);
         let _ = state.tcp_disconnect();
     }
 
@@ -1261,7 +1722,335 @@ mod tests {
             "the mirror never reached the logger: {:?}",
             state.event_log
         );
-        send(&mut state, MenuMessage::StopCapture);
+        send(&mut state, MenuMessage::StopFlight);
         let _ = state.tcp_disconnect();
+    }
+
+    // --- Live groups mode (#293) ---------------------------------------------
+
+    use crate::events::{MapPilot, MapPoint, Status};
+    use crate::launch::{live_flight_csv_path, live_groups_command};
+    use std::collections::BTreeMap;
+
+    /// On the main window for P01, with two Briefs to pick from.
+    fn at_main_with_briefs(inference: &Path, launcher: &FakeLauncher) -> State {
+        let briefs = inference.join("briefs");
+        std::fs::create_dir_all(&briefs).unwrap();
+        std::fs::write(briefs.join("level_holds.csv"), "instruction\n").unwrap();
+        std::fs::write(briefs.join("turns.csv"), "instruction\n").unwrap();
+        at_main(inference, launcher)
+    }
+
+    fn start_live(state: &mut State, flight_id: &str, brief: &str) {
+        send(state, MenuMessage::NewFlight);
+        send(state, MenuMessage::FlightIdChanged(flight_id.into()));
+        send(state, MenuMessage::ModePicked(FlightMode::LiveGroups));
+        send(state, MenuMessage::BriefPicked(brief.into()));
+        send(state, MenuMessage::StartFlight);
+    }
+
+    fn sidecar(launcher: &FakeLauncher, n: usize) -> Arc<Mutex<FakeSidecarState>> {
+        launcher.sidecars.lock().unwrap()[n].1.clone()
+    }
+
+    fn sidecar_count(launcher: &FakeLauncher) -> usize {
+        launcher.sidecars.lock().unwrap().len()
+    }
+
+    /// Queue `events` from the sidecar and let the window read them.
+    fn report(state: &mut State, launcher: &FakeLauncher, events: Vec<ListenerEvent>) {
+        sidecar(launcher, 0).lock().unwrap().queued.extend(events);
+        let _ = gui_update(state, Message::Update);
+    }
+
+    #[test]
+    fn a_new_flight_offers_the_briefs_in_the_briefs_folder() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+
+        send(&mut state, MenuMessage::NewFlight);
+
+        assert_eq!(state.menu.briefs, vec!["level_holds", "turns"]);
+        assert_eq!(state.menu.flight_mode, FlightMode::Capture);
+    }
+
+    #[test]
+    fn live_groups_mode_needs_a_brief_and_starts_nothing_without_one() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+
+        send(&mut state, MenuMessage::NewFlight);
+        send(&mut state, MenuMessage::FlightIdChanged("F1".into()));
+        send(&mut state, MenuMessage::ModePicked(FlightMode::LiveGroups));
+        send(&mut state, MenuMessage::StartFlight);
+
+        let error = state.menu.error.clone().unwrap_or_default();
+        assert!(error.contains("Brief"), "{error:?}");
+        assert_eq!(state.menu.screen, Screen::NewFlight);
+        assert_eq!(sidecar_count(&launcher), 0);
+        assert_eq!(launched_count(&launcher), 0);
+        assert_eq!(store_at(&inference).flights().unwrap(), vec![]);
+    }
+
+    #[test]
+    fn starting_live_groups_records_the_flight_and_runs_the_sidecar_on_the_mirror_port() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        state.mirror_addr_field = "127.0.0.1:6123".into();
+
+        start_live(&mut state, "F1", "turns");
+
+        assert_eq!(state.menu.error, None);
+        assert_eq!(state.menu.screen, Screen::LiveGroups);
+        assert_eq!(launched_count(&launcher), 0, "no capture logger as well");
+        assert_eq!(
+            launcher.sidecars.lock().unwrap()[0].0,
+            live_groups_command(&inference, "P01", "F1", "turns", 6123)
+        );
+        let flights = store_at(&inference).flights().unwrap();
+        assert_eq!(flights.len(), 1);
+        assert_eq!(flights[0].mode, FlightMode::LiveGroups);
+        assert_eq!(flights[0].brief.as_deref(), Some("turns"));
+        let live = state.menu.live.as_ref().expect("no Live groups flight running");
+        assert_eq!(live.flight_id, "F1");
+        assert_eq!(live.csv, live_flight_csv_path(&inference, "F1"));
+        assert_eq!(live.mirror.port, 6123);
+    }
+
+    #[test]
+    fn a_live_groups_flight_whose_file_exists_starts_nothing() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        let csv = live_flight_csv_path(&inference, "F1");
+        std::fs::create_dir_all(csv.parent().unwrap()).unwrap();
+        std::fs::write(&csv, "timestamp\n").unwrap();
+
+        start_live(&mut state, "F1", "turns");
+
+        let error = state.menu.error.clone().unwrap_or_default();
+        assert!(error.contains("F1"), "{error:?}");
+        assert_eq!(sidecar_count(&launcher), 0);
+        assert_eq!(store_at(&inference).flights().unwrap(), vec![]);
+    }
+
+    #[test]
+    fn give_instruction_presses_enter_in_the_sidecar() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        start_live(&mut state, "F1", "turns");
+
+        send(&mut state, MenuMessage::GiveInstruction);
+        send(&mut state, MenuMessage::GiveInstruction);
+
+        assert_eq!(sidecar(&launcher, 0).lock().unwrap().sent, vec!["", ""]);
+    }
+
+    #[test]
+    fn the_panel_shows_what_the_sidecar_reports() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        start_live(&mut state, "F1", "turns");
+        let map = vec![
+            MapPilot {
+                pilot_id: "P01".into(),
+                group: 0,
+                x: -1.0,
+                y: 0.5,
+            },
+            MapPilot {
+                pilot_id: "P02".into(),
+                group: 1,
+                x: 2.0,
+                y: -0.5,
+            },
+        ];
+        let targets: BTreeMap<String, f64> = [("heading".to_string(), 360.0)].into();
+
+        report(
+            &mut state,
+            &launcher,
+            vec![
+                ListenerEvent::Cohort {
+                    agreement: 0.8,
+                    description: String::new(),
+                    pilots: map.clone(),
+                },
+                ListenerEvent::Started {
+                    port: 6123,
+                    pilot_id: "P01".into(),
+                    flight_id: "F1".into(),
+                    csv: String::new(),
+                    instructions_csv: String::new(),
+                    total: 4,
+                    next: Some("hold 270".into()),
+                },
+            ],
+        );
+        {
+            let panel = &state.menu.live.as_ref().unwrap().panel;
+            assert_eq!(panel.cohort, map);
+            assert_eq!((panel.given, panel.total), (0, 4));
+            assert_eq!(panel.instruction, None);
+            assert_eq!(panel.next.as_deref(), Some("hold 270"));
+        }
+
+        report(
+            &mut state,
+            &launcher,
+            vec![
+                ListenerEvent::Instruction {
+                    given: 1,
+                    total: 4,
+                    text: "turn 360".into(),
+                    next: Some("descend 3000".into()),
+                    settling: BTreeMap::new(),
+                    targets: targets.clone(),
+                },
+                ListenerEvent::Status(Status {
+                    state: "scoring".into(),
+                    given: 1,
+                    total: 4,
+                    scored_seconds: 92.0,
+                    min_scored: 60.0,
+                    provisional: false,
+                    group: Some(1),
+                    position: Some(MapPoint { x: 0.25, y: -0.75 }),
+                    ..Status::default()
+                }),
+            ],
+        );
+        let panel = &state.menu.live.as_ref().unwrap().panel;
+        assert_eq!((panel.given, panel.total), (1, 4));
+        assert_eq!(panel.instruction.as_deref(), Some("turn 360"));
+        assert_eq!(panel.next.as_deref(), Some("descend 3000"));
+        assert_eq!(panel.targets, targets);
+        let status = panel.status.as_ref().expect("no status shown");
+        assert_eq!(status.group, Some(1));
+        assert_eq!(status.scored_seconds, 92.0);
+        assert_eq!(panel.position, Some(MapPoint { x: 0.25, y: -0.75 }));
+    }
+
+    #[test]
+    fn a_resumed_flight_shows_the_instruction_in_force() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        start_live(&mut state, "F1", "turns");
+        let targets: BTreeMap<String, f64> = [("altitude".to_string(), 4000.0)].into();
+
+        report(
+            &mut state,
+            &launcher,
+            vec![ListenerEvent::Resumed {
+                given: 2,
+                total: 4,
+                text: "climb 4000".into(),
+                next: Some("turn 360".into()),
+                settling: BTreeMap::new(),
+                targets: targets.clone(),
+            }],
+        );
+
+        let panel = &state.menu.live.as_ref().unwrap().panel;
+        assert_eq!((panel.given, panel.total), (2, 4));
+        assert_eq!(panel.instruction.as_deref(), Some("climb 4000"));
+        assert_eq!(panel.targets, targets);
+    }
+
+    #[test]
+    fn stop_asks_the_sidecar_to_quit_and_ends_the_flight_once_it_has() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        start_live(&mut state, "F1", "turns");
+
+        send(&mut state, MenuMessage::StopFlight);
+        assert_eq!(sidecar(&launcher, 0).lock().unwrap().sent, vec!["q"]);
+
+        // It writes out its files and exits by itself: nothing is killed.
+        sidecar(&launcher, 0).lock().unwrap().process.exit = Some(Some(0));
+        let _ = gui_update(&mut state, Message::Update);
+
+        assert!(!sidecar(&launcher, 0).lock().unwrap().process.killed);
+        assert!(state.menu.live.is_none());
+        assert_eq!(state.menu.screen, Screen::Main);
+        assert_eq!(state.menu.error, None);
+        assert!(
+            state.event_log.iter().any(|e| e.contains("F1") && e.contains("stop")),
+            "{:?}",
+            state.event_log
+        );
+    }
+
+    #[test]
+    fn a_sidecar_that_does_not_quit_in_time_is_killed() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        state.menu.stop_grace = std::time::Duration::ZERO;
+        start_live(&mut state, "F1", "turns");
+
+        send(&mut state, MenuMessage::StopFlight);
+        let _ = gui_update(&mut state, Message::Update);
+
+        assert!(sidecar(&launcher, 0).lock().unwrap().process.killed);
+        assert!(state.menu.live.is_none());
+        assert_eq!(state.menu.screen, Screen::Main);
+    }
+
+    #[test]
+    fn a_sidecar_that_exits_on_its_own_says_why_and_points_at_its_log() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        start_live(&mut state, "F1", "turns");
+
+        {
+            let sidecar = sidecar(&launcher, 0);
+            let mut sidecar = sidecar.lock().unwrap();
+            sidecar.queued.push(ListenerEvent::Error {
+                message: "Port 6123 on 127.0.0.1 is in use".into(),
+            });
+            sidecar.process.exit = Some(Some(1));
+        }
+        let _ = gui_update(&mut state, Message::Update);
+
+        assert!(state.menu.live.is_none());
+        assert_eq!(state.menu.screen, Screen::Main);
+        let error = state.menu.error.clone().unwrap_or_default();
+        assert!(error.contains("is in use"), "the sidecar's own reason: {error:?}");
+        assert!(error.contains("F1.log"), "should point at the log: {error:?}");
+    }
+
+    #[test]
+    fn closing_the_window_ends_a_running_sidecar() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+        start_live(&mut state, "F1", "turns");
+
+        let _ = gui_update(&mut state, Message::WindowCloseRequest(iced::window::Id::unique()));
+
+        assert!(sidecar(&launcher, 0).lock().unwrap().process.killed);
+    }
+
+    #[test]
+    fn capture_mode_still_runs_the_logger_and_no_sidecar() {
+        let inference = temp_inference();
+        let launcher = FakeLauncher::default();
+        let mut state = at_main_with_briefs(&inference, &launcher);
+
+        start(&mut state, "F1");
+
+        assert_eq!(state.menu.screen, Screen::Capturing);
+        assert_eq!(launched_count(&launcher), 1);
+        assert_eq!(sidecar_count(&launcher), 0);
+        assert!(state.menu.live.is_none());
     }
 }

@@ -166,15 +166,16 @@ The relay can start and stop the logger itself, so no terminal is needed. The ad
    - connects TCP to the address in the iMotions box if it is not already connected, and points the mirror at the logger. It keeps retrying the mirror until the logger is listening, which takes a few seconds under `uv`.
 3. **Stop.** `Stop` ends the logger and shows how many Samples were written. The iMotions connection stays up.
 
+**Live groups mode (#293).** Choose `Live groups` on the New flight screen and pick a Brief from `inference/briefs/`. `Start flight` then records the Flight with its Brief and starts the live groups sidecar in place of the logger, writing `inference/data/live_flights/<flight id>.csv`, its Instructions to `<flight id>_instructions.csv` and its output to `<flight id>.log` beside it. The mirror is pointed at the sidecar as it is at the logger. The panel shows the Instruction in force, the next one, the Targets, the scored time and the Performance group once enough is scored, with a map of the reference cohort and the Pilot as a moving dot. Press `Give instruction` at the moment each Instruction is spoken. `Stop` asks the sidecar to write out its files and quit, and ends it after a grace period if it does not. The reference cohort is synthetic pilots until real pilots have Targets, so the group is a demonstration, not a measurement.
+
 `Merge flights` rebuilds `inference/data/all_flights.csv` from every per-Flight file. The per-Flight files are never changed, so merging is always safe to repeat. Pilot metadata is not merged in, because it checks the Performance groups and must not shape them (`docs/adr/0001`). The merge's output goes to `inference/data/merge_flights.log`.
 
-The relay looks for `inference/` beside `relay.exe` and in each folder above it, so both a repo checkout and a folder holding `relay.exe` next to `inference/` work. If it is not found, the start menu says where it looked. The relay also needs `uv` on `PATH`; if it is missing, `Start capture` says so.
+The relay looks for `inference/` beside `relay.exe` and in each folder above it, so both a repo checkout and a folder holding `relay.exe` next to `inference/` work. If it is not found, the start menu says where it looked. The relay also needs `uv` on `PATH`; if it is missing, `Start flight` says so.
 
 Some limits:
 
 - The logger always runs on the relay's PC. To log on a second PC (#264), start it there by hand and use `Connect mirror` as above.
 - With the iMotions box empty, the logger starts but receives nothing until you press `Connect TCP`. The event log says so, and the mirror then reaches the logger by itself. With no iMotions, connect TCP to the mock server.
-- Live groups mode is not in the window yet (#293).
 - Stopping the logger ends it at once, which may lose the Sample being written at that moment (#277).
 
 ## 3. iMotions

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-iced = { version = "*", features = ["tokio"] }
+iced = { version = "*", features = ["tokio", "canvas"] }
 iced_aw = { version = "0.12.0", default-features = false, features = ["card"] }
 dirs = "5.0"
 anyhow = "*"
