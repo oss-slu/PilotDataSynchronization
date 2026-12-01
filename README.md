@@ -31,6 +31,8 @@ Start the components in this order: iMotions (or the mock server) → relay → 
 
 Lab PCs do not need to build anything. Download `PilotDataSync.xpl` and `relay.exe` from the repo's [GitHub Releases page](https://github.com/oss-slu/PilotDataSynchronization/releases).
 
+Setting up the lab PC for a new release, step by step and with what to check: [docs/lab_setup.md](docs/lab_setup.md).
+
 - `PilotDataSync.xpl` goes into X-Plane's `Resources/plugins/PilotDataSync/win_x64/` folder. See [1. X-Plane plugin](#1-x-plane-plugin).
 - `relay.exe` can live anywhere. Run it by double-clicking it. It needs no VC++ redistributable. Double-clicking it opens a console window next to the relay window, where its diagnostic messages go (see [2. Relay](#2-relay)).
 
@@ -81,7 +83,7 @@ The build produces `xplane_plugin/build/PilotDataSync.xpl`.
 Install it into your X-Plane installation using the SDK 3.0 packaging schema, `<plugin name>/<ABI>/<plugin name>.xpl`, beneath `Resources/plugins`:
 
 ```
-X-Plane 12/Resources/plugins/PilotDataSync/win_x64/PilotDataSync.xpl
+X-Plane 11/Resources/plugins/PilotDataSync/win_x64/PilotDataSync.xpl
 ```
 
 Substitute `mac_x64` or `lin_x64` for `win_x64` on those platforms. This layout is documented in `SDK/README.txt` inside the SDK that Meson downloads to `xplane_plugin/subprojects/x-plane-sdk-4.0.1/`.
