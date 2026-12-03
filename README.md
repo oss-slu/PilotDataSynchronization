@@ -52,6 +52,7 @@ To try a branch on the lab PC before it merges, open its CI run under the repo's
 | Python 3 | 3.x | `inference`, and the plugin build | The plugin build uses the same Python that runs Meson |
 | mingw-w64 | any version supporting C++20 | `xplane_plugin` | Needed for native Windows builds too, not only for cross-compiling |
 
+On Windows, [docs/windows-setup.md](docs/windows-setup.md) walks through installing these tools in order, with a check after each step.
 The X-Plane SDK and GoogleTest are not manual installs. Meson downloads both automatically during `meson setup`, using the `.wrap` files in `xplane_plugin/subprojects/`. A failure at that step is a network problem, not a missing folder.
 
 ## Build everything
